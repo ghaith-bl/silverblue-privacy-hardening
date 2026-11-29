@@ -36,6 +36,8 @@ rate limit   10/min burst 20 per rule (noise: 6/min burst 10) -> counters are ex
 | `router_admin4` | `hostfw router-open [MIN]` | gw . 80, gw . 443 with timeout |
 | `lan_allow4` | edit `hostfw.nft` | static `ip . proto . port` exceptions |
 | `noscope_cg` | hostfw-noscope.service (every 5 s, on a change) | GNOME Shell's cgroup ids (`socket cgroupv2 level 5`) |
+| `lan_scan_cg` | `tools/lan-scan.py --ports` (timeout = window) | the port scan's own scope, `system.slice/lan-scan-<stamp>.scope` (`socket cgroupv2 level 2`) |
+| `lan_scan4` | `tools/lan-scan.py --ports` (timeout = window) | the LAN devices under scan |
 
 ## output
 
@@ -45,22 +47,37 @@ rate limit   10/min burst 20 per rule (noise: 6/min burst 10) -> counters are ex
 | 2 | out_lo | oif lo | accept | - |
 | 3 | out_split | ct mark 0xf41, or mark in wg_fwmark from a non-root socket; oif not in if_vm | count + log + reject, every mode | HFW-OUT-SPLIT |
 | 4 | out_noscope | GNOME Shell cgroup (set noscope_cg), not established | count + log, own switch `enforce_noscope` | HFW-OUT-NOSCOPE |
-| 5 | out_dns_vpn | tcp/udp 53,853 -> vpn_dns4 via wg0-mullvad | accept, counted | - |
-| 6 | out_dns_vm | tcp/udp 53,853 via virbr0 | accept | - |
-| 7 | out_dns | any other tcp/udp 53,853 | deny | HFW-OUT-DNS |
-| 8 | out_disco | udp 137,138,1900,3702,5351,5353,5355,27036 / tcp 5355,5357,5358,27036,27037 | deny | HFW-OUT-DISCO |
-| 9 | out_share | tcp 21,111,139,445,548,2049 / udp 69,111,2049, not via virbr0 | deny | HFW-OUT-SHARE |
-| 10 | out_new | oif in if_vpn, ct new | accept + log | HFW-OUT-NEW |
-| 11 | out_trusted | oif in if_trusted | accept | - |
-| 12 | out_wg | meta mark in wg_fwmark, ct mark not 0xf41 | accept, counted | - |
-| 13 | out_vpn_api | uid 0 tcp 443 -> vpn_api4 | accept, counted | - |
-| 14 | out_dhcp4 | udp 68 -> 67 | accept | - |
-| 15 | out_router_icmp | icmp echo-request -> router4 | accept | - |
-| 16 | out_router_admin | ip . tcp port in router_admin4 | accept + log | HFW-OUT-ROUTER-ADMIN |
-| 17 | out_lan_allow | ip . proto . port in lan_allow4 | accept + log | HFW-OUT-LAN-ALLOW |
-| 18 | out_ndp6 | icmpv6 RS, NS, NA, MLDv2 report | accept | - |
-| 19 | out_lan | daddr private / link-local / CGNAT / multicast / broadcast | deny | HFW-OUT-LAN |
-| 20 | out_leak | anything else on uplink | deny | HFW-OUT-LEAK |
+| 5 | out_lan_scan | the scan's scope (set lan_scan_cg) -> set lan_scan4, IPv4 | accept + log | HFW-OUT-LAN-SCAN |
+| 6 | out_dns_vpn | tcp/udp 53,853 -> vpn_dns4 via wg0-mullvad | accept, counted | - |
+| 7 | out_dns_vm | tcp/udp 53,853 via virbr0 | accept | - |
+| 8 | out_dns | any other tcp/udp 53,853 | deny | HFW-OUT-DNS |
+| 9 | out_disco | udp 137,138,1900,3702,5351,5353,5355,27036 / tcp 5355,5357,5358,27036,27037 | deny | HFW-OUT-DISCO |
+| 10 | out_share | tcp 21,111,139,445,548,2049 / udp 69,111,2049, not via virbr0 | deny | HFW-OUT-SHARE |
+| 11 | out_new | oif in if_vpn, ct new | accept + log | HFW-OUT-NEW |
+| 12 | out_trusted | oif in if_trusted | accept | - |
+| 13 | out_wg | meta mark in wg_fwmark, ct mark not 0xf41 | accept, counted | - |
+| 14 | out_vpn_api | uid 0 tcp 443 -> vpn_api4 | accept, counted | - |
+| 15 | out_dhcp4 | udp 68 -> 67 | accept | - |
+| 16 | out_router_icmp | icmp echo-request -> router4 | accept | - |
+| 17 | out_router_admin | ip . tcp port in router_admin4 | accept + log | HFW-OUT-ROUTER-ADMIN |
+| 18 | out_lan_allow | ip . proto . port in lan_allow4 | accept + log | HFW-OUT-LAN-ALLOW |
+| 19 | out_ndp6 | icmpv6 RS, NS, NA, MLDv2 report | accept | - |
+| 20 | out_lan | daddr private / link-local / CGNAT / multicast / broadcast | deny | HFW-OUT-LAN |
+| 21 | out_leak | anything else on uplink | deny | HFW-OUT-LEAK |
+
+`out_lan_scan` (2026-11-29): the LAN port / service scan (`tools/lan-scan.py --ports`,
+docs/lan-scan.md). nmap runs in its own transient scope and sends IP packets through
+the kernel (`--send-ip`), so each probe is matched here (raw sockets have a socket and
+a cgroup; nmap's default raw ethernet frames would pass no netfilter hook at all).
+- two sets, both filled per scan with a timeout (15 min quick, 45 min thorough): the
+  window closes by itself; lan-scan.py, its safety timer and `lan-scan-restore.service`
+  (boot) flush them
+- before the never-leave rules: a scan probes DNS, NetBIOS, SMB ... on the devices on
+  purpose; only to the devices under scan, never anywhere else
+- inbound is unchanged: replies are `established` / `related`; anything new from the LAN
+  still meets the uplink's firewalld zone (lan-scan.py refuses unless it is drop / block)
+- Mullvad's own table blocks the LAN too: lan-scan.py sets its local network sharing to
+  allow for the scan and back to block after it (marker file first, then the change)
 
 `out_wg`: the Mullvad daemon sets mark 0x6d6f6c65 on the relay transport (setting a
 mark needs CAP_NET_ADMIN). Its API calls outside the tunnel have no mark: `out_vpn_api`

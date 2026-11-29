@@ -1,48 +1,167 @@
-# LAN device scan (`tools/lan-scan.py`)
+# LAN device and port scan (`tools/lan-scan.py`)
 
-Which devices are on the network this laptop is on, and which are new. Part 1 (step
-11b2b-1, 2026-11-27): discovery only. Part 2 (planned): port / service scan of the devices
-(tcp top 1000 + udp top 50, version detection) through a short hostfw window bound to the
-scan's own cgroup, Mullvad's LAN setting opened for it and closed again (trap, a timer
-as a safety net, a boot check).
+## 1. Purpose
 
-## Run
+The tool answers two questions about the local network the laptop is attached to:
+which devices are present (and which are new since the last scan), and which network
+services those devices expose. The second answer is meant to be acted on: each risky
+service is reported together with a plain-language recommendation that can be passed
+on to the person responsible for the network.
 
-    sudo tools/lan-scan.py        # as the admin, from this repo's clone (nmap layered: docs/ids.md)
+Part 1 (discovery, step 11b2b-1, 2026-11-27) and part 2 (port / service scan,
+step 11b2b-2, 2026-11-29) share one tool, one consent model and one data store.
 
-Only on my own network, or one whose owner agrees. The first scan of a network asks:
+## 2. Authorization and scope
+
+A port scan is an active test of systems. It is performed only with the authorization
+of the network's owner, as recommended for any security test (NIST SP 800-115,
+section 6 and appendix B, rules of engagement); scanning a network without that authorization may
+be unlawful. The tool enforces the question, not the answer: the first scan of a
+network asks
 
     1  yes, the owner agrees: scan, and remember this network
-    2  yes, this time only (nothing kept on disk)
+    2  yes, this time only (best for someone else's network: nothing kept)
     0  stop, scan nothing
 
-## What it does
+Option 2 is intended for networks of relatives or friends who agreed to a single check:
+the report is shown on screen and nothing about their devices is stored.
 
-- Refused when: not root, hostfw not in enforce, Mullvad not connected, no IPv4 default
-  route, the uplink is a tunnel / bridge (`wg*`, `tun*`, `virbr*`, ...), the subnet is not
-  RFC 1918 (10/8, 172.16/12, 192.168/16) or larger than a /22, no ARP entry for the router.
-- `nmap -sn -PR -n -e <uplink> --max-retries 2 <subnet>`: ARP ping. ARP is not IP, so
-  hostfw and Mullvad's kill switch (nftables `inet` tables) are not in its way: nothing
-  is opened, no packet leaves through the tunnel or outside it. nmap's screen output
-  (it has MACs) is thrown away; a progress line every 10 s.
-- Report per device: address, `router` / `this laptop`, maker from nmap's MAC list or
-  `random MAC` (locally administered bit: phones and laptops with MAC randomization),
-  `first scan` / `known since <date>` / `NEW`, then the devices gone since the last scan.
-  A device seen once stays known (back later = known, not new).
+The scan is limited to the laptop's own IPv4 subnet (RFC 1918, a /22 or smaller), to the
+devices that answered the ARP ping, and to well-known TCP / UDP ports. No credentials are
+tried, no vulnerability is exploited, no NSE script other than version detection runs.
 
-## Privacy
+## 3. Usage
 
-- No MAC address and no Wi-Fi name is printed, and none is kept outside root-only files.
-- Network id = HMAC-SHA256(key, router MAC + subnet) (no Wi-Fi name needed: the router's
-  MAC already tells networks apart); device id = HMAC-SHA256(key, MAC).
-- `/etc/harden-workstation/lan-scan.key` (root 0600, random, made by the first run),
-  `/etc/harden-workstation/lan-scan.known` (root 0600: network ids + date of consent).
-- `/var/lib/hardening/lan-scan/<id8>/` (root 0700): nmap's XML (has the MACs: local only,
-  never uploaded), `devices.json` (device ids, addresses, makers, dates), the reports.
-- "This time only": the XML is removed after the report, no device list is kept.
+    sudo tools/lan-scan.py                    # discovery only
+    sudo tools/lan-scan.py --ports            # discovery + quick port scan of every device
+    sudo tools/lan-scan.py --ports ADDRESS    # discovery + quick port scan of one device
+    sudo tools/lan-scan.py --thorough ADDRESS # discovery + full TCP port scan of one device
+    sudo tools/lan-scan.py --restore          # close a window left open (normally automatic)
 
-## Limits
+Run as the admin, from this repository's clone (nmap is layered: docs/ids.md).
+Before a port scan the tool lists every change it is about to make and asks again
+(`1 go` / `0 stop`).
+
+| plan | TCP | UDP | detection | per device | window |
+|---|---|---|---|---|---|
+| quick | top 1000 | top 50 | `-sV --version-light`, `-O --osscan-limit` | 10 min | 15 min |
+| thorough | 1-65535 | top 200 | `-sV`, `-O` | 40 min | 45 min |
+
+"Top" means the most frequent ports in nmap's `nmap-services` table. Common options:
+`-sS -sU -Pn -n -T4 --max-retries 2 --send-ip -e <uplink>`; all devices of a run are
+scanned in one nmap process, in parallel.
+
+## 4. Preconditions (the tool refuses otherwise)
+
+- root; hostfw in enforce mode; Mullvad connected; an IPv4 default route whose
+  interface is neither a tunnel nor a bridge; a private subnet of /22 or smaller; an
+  ARP entry for the router.
+- Port scans in addition: the uplink's firewalld zone is `drop` or `block`; the loaded
+  hostfw ruleset has the scan sets; `lan-scan-restore.service` is installed and enabled
+  (`sudo firewall/hostfw.sh install`); Mullvad's local network sharing setting is
+  readable.
+
+## 5. Method
+
+### 5.1 Discovery
+
+`nmap -sn -PR -n -e <uplink> --max-retries 2 <subnet>`: an ARP ping. ARP is not IP, so
+neither hostfw nor Mullvad's kill switch (both nftables `inet` tables) is involved and
+nothing is opened. Report per device: address, `router` / `this laptop`, maker from the
+MAC prefix or `random MAC` (locally administered bit), `first scan` / `known since` /
+`NEW`, then the devices gone since the last scan.
+
+### 5.2 Port and service scan
+
+Both host firewalls block the LAN by design, so the scan needs a window. The window is
+bound to the scan itself rather than to the whole system:
+
+1. nmap is started in its own transient systemd scope,
+   `system.slice/lan-scan-<stamp>.scope`, and waits until the window is open.
+2. hostfw: the scope's cgroup goes into set `lan_scan_cg`, the device addresses into set
+   `lan_scan4`, both with a timeout equal to the window. Rule `out_lan_scan` accepts
+   (and logs, `HFW-OUT-LAN-SCAN`) only packets from that cgroup to those addresses; it
+   sits before the never-leave rules because a scan probes DNS, NetBIOS and SMB on
+   purpose. Every other program keeps meeting `out_lan` (rejected in enforce mode).
+3. Mullvad: its own table blocks the LAN as well. The tool sets "local network sharing"
+   from `block` to `allow` for the scan and back afterwards. If the setting is already
+   `allow` (the user's choice), it is left unchanged. Internet traffic stays in the
+   tunnel throughout: the setting only concerns private address ranges, and the Mullvad
+   app does not let traffic to public addresses leave outside the tunnel with it
+   (Mullvad's response to TunnelCrack, 2023).
+4. nmap sends IP packets through the kernel (`--send-ip`). Without it, nmap writes raw
+   Ethernet frames, which pass no netfilter hook: the probes would bypass both firewalls
+   and would not be counted. With it, every probe is filtered and counted
+   (`out_lan_scan`).
+5. Inbound policy is not changed. Replies are `established` / `related`; a new
+   connection from the LAN still meets the uplink's `drop` zone.
+
+### 5.3 Safety mechanisms
+
+The Mullvad setting is the only change that would outlive the process, so it has three
+independent ways back:
+
+- `try` / `finally` in the tool, also on Ctrl-C, SIGTERM and SIGHUP;
+- a transient systemd timer, `lan-scan-safety`, started before the change, which runs
+  `lan-scan-restore.service` after the window plus 2 minutes;
+- `lan-scan-restore.service` at boot (after `mullvad-daemon.service`), for a crash or a
+  power loss during the scan.
+
+A marker file (`/var/lib/hardening/lan-scan/mullvad-lan.restore`, root 0600) is written
+before the change and removed only after `mullvad lan get` reports `block` again; the
+unit acts only when it exists. The hostfw sets need no such care: they expire by
+themselves and are empty after every boot.
+
+## 6. Results and their interpretation
+
+Per device: open ports with nmap's service name and product / version, the best OS
+guess with its accuracy, the count of UDP ports in state `open|filtered` (no answer:
+open or filtered, not decidable), and the changes since the last port scan of that
+device (new open ports, closed ports).
+
+Risky services are listed with a level and a recommendation in plain words:
+
+| level | meaning | examples |
+|---|---|---|
+| high | fix soon: unencrypted logins, file sharing, remote desktops, open databases, UPnP | telnet, FTP, SMB, RDP, VNC, UPnP, SNMP, TFTP, MySQL, Redis |
+| medium | check it: often needed, often weak | web admin page over http only, MQTT, RTSP camera stream, TR-069, NFS |
+| info | good to know | SSH (fine with keys only and updates) |
+
+A finding is a lead, not a verdict: a service may be needed, and the scan cannot see its
+configuration (passwords, access lists, firmware age).
+
+## 7. Data handling and privacy
+
+- No MAC address and no Wi-Fi name is printed; product strings are masked for MACs.
+- Network id = HMAC-SHA256(key, router MAC + subnet); device id = HMAC-SHA256(key, MAC).
+  Key: `/etc/harden-workstation/lan-scan.key` (root 0600, random); consent list:
+  `/etc/harden-workstation/lan-scan.known` (root 0600, ids and dates only).
+- `/var/lib/hardening/lan-scan/<id8>/` (root 0700): nmap's XML (contains MACs: local
+  only, never uploaded), `devices.json`, `ports.json` (open ports per device id), the
+  reports.
+- "This time only": the XML files are removed after the report, no list is kept.
+- `/run/hardening/lan-scan.active` and `lan-scan.last` (0644) hold the start and end
+  times of a port scan only, so that sectop can tell the laptop's own scan from an
+  attack (Suricata's scan signatures fire on it).
+
+## 8. Limitations
 
 - Wi-Fi with client isolation (hotspots, guest networks): only the router answers.
-- A device that does not answer ARP is not seen (rare: ARP is needed to talk on the LAN).
-- The maker comes from the MAC's prefix: a randomized MAC has none.
+- A device that does not answer ARP is not seen (rare: ARP is needed to talk on a LAN).
+- The maker comes from the MAC prefix: a randomized MAC has none.
+- DNS (port 53) on a device may show as filtered: the Mullvad app blocks DNS outside the
+  tunnel independently of the local network sharing setting.
+- UDP results are slow and partly undecidable (`open|filtered`); OS detection needs at
+  least one open and one closed TCP port.
+- IPv4 only.
+
+## References
+
+- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment (2008):
+  section 4 (network discovery, port and service identification), section 6 and
+  appendix B (planning, rules of engagement).
+- Nmap Reference Guide: port scanning techniques, `--send-ip`, `--host-timeout`,
+  service / version detection, OS detection (nmap.org/book/man.html).
+- Mullvad: "Response to TunnelCrack vulnerability disclosure" (2023-08-09), local
+  network sharing allows only private address ranges.
+- nftables wiki: sets with timeouts; `socket cgroupv2` matching.

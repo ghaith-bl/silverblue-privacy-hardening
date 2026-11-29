@@ -43,6 +43,8 @@ hostfw.sh                     apply | observe | enforce | confirm | sync | api-u
 hostfw.service                boot unit (own unit - not nftables.service)
 hostfw-noscope.py             watcher: GNOME Shell's cgroup id -> set noscope_cg (out_noscope)
 hostfw-noscope.service        its unit (root, CAP_NET_ADMIN only, every 5 s)
+lan-scan-restore.service      closes the LAN port scan window at boot / from its safety timer
+                              (tools/lan-scan.py --ports: Mullvad LAN setting, scan sets)
 nm-dispatcher/90-hostfw-sync  re-sync router4 (+ wg_fwmark while the tunnel is up) on network up
 hostfw.local.example         template for /etc/hostfw/local.conf (this machine's addresses)
 firewalld-cleanup.sh          drop-zone legacy rich rules (runtime, then --permanent)
@@ -58,6 +60,7 @@ Installed paths:
 /etc/hostfw/noscope                                observe | enforce (out_noscope only)
 /usr/local/sbin/hostfw-noscope
 /etc/systemd/system/hostfw-noscope.service         WantedBy=hostfw.service
+/etc/systemd/system/lan-scan-restore.service       WantedBy=multi-user.target
 /etc/hostfw/local.conf                             vpn_dns4, vpn_api4 (root 0600, never in git)
 /etc/systemd/system/hostfw.service
 /etc/NetworkManager/dispatcher.d/90-hostfw-sync
