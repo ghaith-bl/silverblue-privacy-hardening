@@ -109,7 +109,11 @@ independent ways back:
 
 A marker file (`/var/lib/hardening/lan-scan/mullvad-lan.restore`, root 0600) is written
 before the change and removed only after `mullvad lan get` reports `block` again; the
-unit acts only when it exists. The hostfw sets need no such care: they expire by
+unit acts only when it exists. All of the unit's steps run in one `/bin/sh -c`: with
+`NoNewPrivileges=yes`, systemd's own exec of `/usr/sbin/nft` needs an SELinux domain
+transition (to `iptables_t`) that NoNewPrivileges forbids; the first version failed so
+("Permission denied", logged as `SELINUX_ERR`, not as an AVC). From the shell, nft runs
+in the shell's domain, as in `hostfw-noscope.service`. The hostfw sets need no such care: they expire by
 themselves and are empty after every boot.
 
 ## 6. Results and their interpretation
@@ -140,9 +144,19 @@ configuration (passwords, access lists, firmware age).
   only, never uploaded), `devices.json`, `ports.json` (open ports per device id), the
   reports.
 - "This time only": the XML files are removed after the report, no list is kept.
-- `/run/hardening/lan-scan.active` and `lan-scan.last` (0644) hold the start and end
-  times of a port scan only, so that sectop can tell the laptop's own scan from an
-  attack (Suricata's scan signatures fire on it).
+- `/var/lib/lan-scan/summary.json` (root:sectop 0640; root 0600 without a `sectop`
+  group): the last port scan results per network and device, for sectop's ports box:
+  address, role, maker, OS guess, open ports with service / product, risky services
+  with the recommendation, new / closed ports since the scan before. No MAC: the network
+  is recognized by a tag, SHA-256 of a fixed prefix and the router's MAC (sectop reads
+  that MAC from the ARP table itself), plus the router's address and the subnet. Up to
+  20 networks (oldest dropped), 64 devices each. Written only for remembered networks
+  (answer 1); a scan of one device updates that device and keeps the others.
+- `/run/lan-scan/lan-scan.active` and `lan-scan.last` (0644, in a 0755 directory) hold
+  the start and end times of a port scan only, so that sectop can tell the laptop's own
+  scan from an attack (Suricata's scan signatures fire on it). Both directories are made
+  0755 explicitly: the tool runs under umask 077 (admin 84 found the first version's
+  `/run/hardening` at 0700, unreadable for sectop).
 
 ## 8. Limitations
 

@@ -377,12 +377,20 @@ class PortScanTest(unittest.TestCase):
         with open(os.path.join(ROOT, "firewall", "lan-scan-restore.service")) as f:
             unit = f.read()
         self.assertIn(os.path.join(LS.VAR, LS.MARKER_NAME), unit)
-        for line in ("ExecStart=-/usr/bin/systemctl stop lan-scan-*.scope",
-                     "ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan4",
-                     "ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan_cg",
-                     "After=mullvad-daemon.service hostfw.service", "WantedBy=multi-user.target"):
+        execs = [x for x in unit.splitlines() if x.startswith("ExecStart")]
+        # one shell for all steps: systemd's own exec of nft fails under NoNewPrivileges
+        # (SELinux transition to iptables_t, admin 84)
+        self.assertEqual(len(execs), 1)
+        self.assertTrue(execs[0].startswith("ExecStart=/bin/sh -c '"))
+        body = unit[unit.index("ExecStart="):unit.index("\nNoNewPrivileges=yes")]
+        for part in ('/usr/bin/systemctl stop "lan-scan-*.scope"',
+                     '/usr/sbin/nft flush set inet hostfw "$$s"', "for s in lan_scan4 lan_scan_cg",
+                     "/usr/bin/mullvad lan set block"):
+            self.assertIn(part, body)
+        for line in ("After=mullvad-daemon.service hostfw.service", "WantedBy=multi-user.target",
+                     "NoNewPrivileges=yes"):
             self.assertIn(line, unit)
-        shell = [x for x in unit.splitlines() if x.startswith("ExecStart=/bin/sh")][0]
+        shell = body.replace("\\\n", " ")
         self.assertNotRegex(shell, r"(?<!\$)\$(?!\$)[a-z(]")     # every shell $ doubled for systemd
         with open(os.path.join(ROOT, "firewall", "hostfw.nft")) as f:
             nft = f.read()
@@ -392,6 +400,56 @@ class PortScanTest(unittest.TestCase):
         self.assertLess(out.index("@lan_scan_cg"), out.index("th dport { 53, 853 }"))
         self.assertIn('log prefix "HFW-OUT-LAN-SCAN: "', nft)
         self.assertTrue(LS.SCOPE_PREFIX.startswith("lan-scan-"))
+
+    def test_summary_for_sectop(self):
+        got = LS.parse_ports(PORTS)
+        macs = {GW: GW_MAC, TV: TV_MAC}
+        makers = {GW: "ICANN, IANA Department", TV: "Some Maker"}
+        old = {LS.dev_id(KEY, GW_MAC): {"date": "2026-11-20", "open": ["tcp/22", "tcp/53"]}}
+        devs = LS.summary_entry(got, macs, makers, KEY, GW, old, 1000, "quick")
+        gw = devs[0]
+        self.assertEqual((gw["ip"], gw["role"], gw["os"]), (GW, "router", "Linux 4.X (91%)"))
+        self.assertEqual(gw["new"], ["tcp/80", "udp/1900"])
+        self.assertEqual(gw["closed"], ["tcp/22"])
+        self.assertEqual(gw["open"][0], ["tcp", 53, "domain", "dnsmasq"])
+        self.assertEqual(gw["risks"][0][:2], ["high", "udp 1900"])
+        self.assertIsNone(devs[1]["new"])
+        self.assertNotIn(TV_MAC.upper(), json.dumps(devs))
+        self.assertEqual(LS.router_tag(GW_MAC.upper()), LS.router_tag(GW_MAC))
+        self.assertEqual(len(LS.router_tag(GW_MAC)), 16)
+        # sectop's modules/lan router_tag() pins the same value (tests/test_lan.py TAG_A)
+        mac_a = ":".join(["02", "00", "00", "00", "00", "01"])      # sectop's test MAC_A
+        self.assertEqual(LS.router_tag(mac_a), "02572c2e8f186b74")
+        if os.geteuid() != 0:
+            return
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        path = os.path.join(d, "share", "summary.json")
+        old_umask = os.umask(0o077)
+        try:
+            how = LS.share_summary("aaaa1111", "t1", "10.9.8.0/24", GW, devs, 1000, path,
+                                   group="no-such-group-x")
+            self.assertEqual(how, "600 root:root")
+            # a scan of one device later keeps the other device
+            one = [dict(devs[0], when=2000)]
+            LS.share_summary("aaaa1111", "t1", "10.9.8.0/24", GW, one, 2000, path,
+                             group="root")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+            self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o755)
+            with open(path) as f:
+                net = json.load(f)["networks"]["aaaa1111"]
+            self.assertEqual([(x["ip"], x["when"]) for x in net["devices"]],
+                             [(GW, 2000), (TV, 1000)])
+            self.assertEqual(net["when"], 2000)
+            for i in range(LS.SHARE_NETS + 2):            # oldest networks dropped
+                LS.share_summary(f"n{i:07d}", "t", "10.9.8.0/24", GW, one, 3000 + i, path,
+                                 group="root")
+            with open(path) as f:
+                nets = json.load(f)["networks"]
+            self.assertEqual(len(nets), LS.SHARE_NETS)
+            self.assertNotIn("aaaa1111", nets)
+        finally:
+            os.umask(old_umask)
 
     def test_exec_when_go_only_nmap(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -453,7 +511,7 @@ class PortsMainTest(unittest.TestCase):
         self.lan = lan
         keys = ("ROUTE", "ARP", "NMAP", "NFT", "MULLVAD", "ETC", "KEY", "KNOWN", "VAR", "ask",
                 "SYSTEMD_RUN", "SYSTEMCTL", "FIREWALL_CMD", "NMAP_SERVICES", "CGROOT", "RUN_DIR",
-                "RESTORE_UNIT_FILE", "PYTHON")
+                "RESTORE_UNIT_FILE", "PYTHON", "SHARE")
         old = {k: getattr(LS, k) for k in keys}
         self.addCleanup(lambda: [setattr(LS, k, v) for k, v in old.items()])
         LS.ROUTE, LS.ARP = os.path.join(d, "route"), os.path.join(d, "arp")
@@ -465,6 +523,7 @@ class PortsMainTest(unittest.TestCase):
         LS.ETC = os.path.join(d, "etc")
         LS.KEY, LS.KNOWN, LS.VAR = LS.ETC + "/k", LS.ETC + "/known", os.path.join(d, "var")
         LS.CGROOT, LS.RUN_DIR = os.path.join(d, "cg"), os.path.join(d, "run")
+        LS.SHARE = os.path.join(d, "share", "summary.json")
         LS.PYTHON = sys.executable
         os.makedirs(LS.CGROOT)
 
@@ -513,6 +572,20 @@ class PortsMainTest(unittest.TestCase):
         self.assertIn("ports.json", files)
         for n in files:
             self.assertEqual(os.stat(os.path.join(LS.VAR, netdir, n)).st_mode & 0o077, 0, n)
+        # for sectop: summary next to the results, no MAC, dirs 0755 under umask 077
+        with open(LS.SHARE) as f:
+            share = f.read()
+        for mac in (GW_MAC, TV_MAC, RND_MAC, GW_MAC.upper(), TV_MAC.upper()):
+            self.assertNotIn(mac, share)
+        nets = json.loads(share)["networks"]
+        [entry] = nets.values()
+        self.assertEqual(entry["router_tag"], LS.router_tag(GW_MAC))
+        self.assertEqual(entry["gw"], GW)
+        self.assertEqual([x["ip"] for x in entry["devices"]], [GW, TV])
+        self.assertIsNone(entry["devices"][0]["new"])               # first port scan
+        self.assertEqual(os.stat(os.path.dirname(LS.SHARE)).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(LS.RUN_DIR).st_mode & 0o777, 0o755)
+        self.assertIn("for sectop (ports box)", text)
         # second run: no change since the first
         rc, text = self.run_main(["--ports", GW], ["1"])
         self.assertEqual(rc, 0, text)
@@ -528,6 +601,7 @@ class PortsMainTest(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("this time only: nothing kept", text)
         self.assertFalse(os.path.exists(LS.KNOWN))
+        self.assertFalse(os.path.exists(LS.SHARE))                  # nothing for sectop either
         self.assertEqual([n for n in os.listdir(LS.VAR) if n != LS.MARKER_NAME], [])
 
     def test_refusals(self):

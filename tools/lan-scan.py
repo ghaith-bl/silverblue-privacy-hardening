@@ -44,11 +44,14 @@ consent list /etc/harden-workstation/lan-scan.known (root 0600, ids only).
 nmap's XML (has the MACs) stays in /var/lib/hardening/lan-scan/<id8>/ (root 0700),
 the device list and the open ports per device (ids, addresses, makers, dates) next to it.
 "This time only" (2) keeps nothing: the XML is removed after the report, no lists.
-/run/hardening/lan-scan.active | .last (0644): start / end time of a port scan only, for
+/var/lib/lan-scan/summary.json (root:sectop 0640, no MAC): the last results per network
+and device, for sectop's ports box (remembered networks only).
+/run/lan-scan/lan-scan.active | .last (0644): start / end time of a port scan only, for
 sectop (its own scan, not an attack). Exit: 0 done, 1 refused / stopped, 2 error.
 """
 
 import datetime
+import grp
 import hashlib
 import hmac
 import ipaddress
@@ -79,7 +82,12 @@ FIREWALL_CMD = "/usr/bin/firewall-cmd"
 NMAP_SERVICES = "/usr/share/nmap/nmap-services"
 PYTHON = "/usr/bin/python3"
 CGROOT = "/sys/fs/cgroup"
-RUN_DIR = "/run/hardening"
+RUN_DIR = "/run/lan-scan"                          # 0755: start / end times, for sectop
+SHARE = "/var/lib/lan-scan/summary.json"            # 0640 root:sectop: last results, for sectop
+SHARE_GROUP = "sectop"
+SHARE_NETS = 20
+SHARE_DEVICES = 64
+SHARE_PORTS = 64
 RESTORE_UNIT = "lan-scan-restore.service"           # firewall/lan-scan-restore.service
 RESTORE_UNIT_FILE = "/etc/systemd/system/" + RESTORE_UNIT
 SAFETY = "lan-scan-safety"                          # transient timer + service
@@ -220,16 +228,17 @@ def write_root(path: str, text: str, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
-def read_text(path: str, limit: int = 1 << 20):
-    """A root-only file of mine: regular, not a link, -> text, None when missing."""
+def read_text(path: str, limit: int = 1 << 20, bad_bits: int = 0o077):
+    """A root-only file of mine: regular, not a link, -> text, None when missing.
+    bad_bits 0o037: group read allowed (the summary for sectop)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-            raise ValueError(f"{path}: not my own 0600 regular file (mode {st.st_mode & 0o777:o})")
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & bad_bits:
+            raise ValueError(f"{path}: not my own regular file (mode {st.st_mode & 0o777:o})")
         return f.read(limit).decode("utf-8", "replace")
 
 
@@ -551,10 +560,85 @@ def refuse_ports(zone, sets_loaded: bool, unit_ok: bool, lan_state) -> str:
     return ""
 
 
+def own_dir(d: str) -> None:
+    """A directory of this tool that others may enter: root, 0755 (makedirs alone gives
+    0700 under this tool's umask 077: admin 84 found /run/hardening so)."""
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+        raise OSError(f"{d}: not a root-owned directory")
+    os.chmod(d, 0o755)
+
+
 def write_public(path: str, text: str) -> None:
-    """/run/hardening/*: 0644, for sectop (times only)."""
-    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    """/run/lan-scan/*: 0644, for sectop (times only)."""
+    own_dir(os.path.dirname(path))
     write_root(path, text, 0o644)
+
+
+def router_tag(mac: str) -> str:
+    """Tells sectop which network a summary is for (sectop reads the router's MAC from the
+    ARP table itself); the file is root:sectop 0640, never uploaded."""
+    return hashlib.sha256(b"lan-scan-router1:" + mac.lower().encode()).hexdigest()[:16]
+
+
+def summary_entry(scanned: dict, macs: dict, makers: dict, key: bytes, gw: str,
+                  last: dict, now: int, kind: str) -> list:
+    """-> devices for sectop's ports box: address, role, maker, OS, open ports, risks,
+    new / closed since the last port scan. No MAC (MACs are only used for the diff)."""
+    out = []
+    for ip in sorted(scanned, key=ipaddress.IPv4Address)[:SHARE_DEVICES]:
+        rec = scanned[ip]
+        now_open = sorted(f"{o['proto']}/{o['port']}" for o in rec["open"])
+        mac = macs.get(ip)
+        old = last.get(dev_id(key, mac)) if mac else None
+        old_open = old.get("open") if isinstance(old, dict) else None
+        out.append({
+            "ip": ip, "role": "router" if ip == gw else "",
+            "maker": clean(makers.get(ip, ""), 40), "os": rec["os"], "when": now,
+            "kind": kind, "maybe": rec["maybe"],
+            "open": [[o["proto"], o["port"], o["service"], o["product"]]
+                     for o in rec["open"][:SHARE_PORTS]],
+            "risks": [list(r) for r in risks(rec)],
+            "new": [x for x in now_open if x not in old_open] if old_open is not None else None,
+            "closed": [x for x in old_open if x not in now_open][:SHARE_PORTS]
+            if old_open is not None else None})
+    return out
+
+
+def share_summary(nid8: str, tag: str, subnet, gw: str, devices: list, now: int,
+                  path: str = None, group: str = None) -> str:
+    """Merge this scan into /var/lib/lan-scan/summary.json (per network, per device: a
+    scan of one device keeps the others). -> the file's mode as text."""
+    path = path or SHARE
+    group = group or SHARE_GROUP
+    own_dir(os.path.dirname(path))
+    try:
+        old = json.loads(read_text(path, bad_bits=0o037) or "{}")
+    except (ValueError, OSError):
+        old = {}
+    nets = old.get("networks") if isinstance(old, dict) else None
+    nets = nets if isinstance(nets, dict) else {}
+    net = nets.get(nid8) if isinstance(nets.get(nid8), dict) else {}
+    devs = {d["ip"]: d for d in net.get("devices", []) if isinstance(d, dict) and "ip" in d}
+    for d in devices:
+        devs[d["ip"]] = d
+    nets[nid8] = {"router_tag": tag, "subnet": str(subnet), "gw": gw, "when": now,
+                  "devices": [devs[k] for k in sorted(devs, key=ipaddress.IPv4Address)]
+                  [:SHARE_DEVICES]}
+    if len(nets) > SHARE_NETS:
+        for k in sorted(nets, key=lambda k: nets[k].get("when", 0))[:len(nets) - SHARE_NETS]:
+            del nets[k]
+    try:
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        gid = None
+    mode = 0o640 if gid is not None else 0o600
+    write_root(path, json.dumps({"v": 1, "networks": nets}, indent=1, sort_keys=True) + "\n",
+               mode)
+    if gid is not None:
+        os.chown(path, 0, gid)
+    return f"{mode:o} root:{group if gid is not None else 'root'}"
 
 
 def safety_start(minutes: int) -> int:
@@ -914,13 +998,13 @@ def main(argv=None) -> int:
     else:
         d = tempfile.mkdtemp(prefix="lan-scan-")       # this time only: removed below
     try:
-        return _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state)
+        return _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state, gw_mac)
     finally:
         if not keep_files:
             shutil.rmtree(d, ignore_errors=True)
 
 
-def _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state) -> int:
+def _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state, gw_mac) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     xml_path = os.path.join(d, f"{stamp}-discovery.xml")
     say(f"== discovery: ARP ping of {subnet} (about 5-30 s)")
@@ -964,11 +1048,14 @@ def _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state) -> i
     if not targets:
         say("no device to scan (only this laptop answered)")
         return 0
-    return with_signals(lambda: _ports(mode, targets, hosts, d, keep_files, key, dev, gw,
+    net = (gw, subnet, gw_mac)
+    return with_signals(lambda: _ports(mode, targets, hosts, d, keep_files, key, dev, net,
                                        today, lan_state, stamp))
 
 
-def _ports(mode, targets, hosts, d, keep_files, key, dev, gw, today, lan_state, stamp) -> int:
+def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
+           stamp) -> int:
+    gw, subnet, gw_mac = net
     plan = PLANS[mode]
     try:
         with open(NMAP_SERVICES, encoding="utf-8", errors="replace") as f:
@@ -1073,6 +1160,14 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, gw, today, lan_state, 
         return 0
     old = last if isinstance(last, dict) else {}
     write_root(ports_path, json.dumps({**old, **keep}, indent=1, sort_keys=True) + "\n")
+    if gw_mac:
+        try:
+            how = share_summary(os.path.basename(d), router_tag(gw_mac), subnet,
+                                gw, summary_entry(scanned, macs, makers, key, gw, old,
+                                                  int(time.time()), mode), int(time.time()))
+            say(f"for sectop (ports box): {SHARE} ({how}, no MAC)")
+        except OSError as e:
+            say(f"for sectop: not written ({e})")
     write_root(os.path.join(d, f"{stamp}-{mode}-ports-report.txt"),
                "\n".join(lines + [""] + fix) + "\n")
     say(f"kept (root only): {d}/  (nmap XML, open ports per device, report)")

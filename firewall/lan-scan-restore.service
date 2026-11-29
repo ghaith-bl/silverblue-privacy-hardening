@@ -13,11 +13,31 @@ Wants=mullvad-daemon.service
 
 [Service]
 Type=oneshot
-ExecStart=-/usr/bin/systemctl stop lan-scan-*.scope
-ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan4
-ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan_cg
-# the daemon may still be starting at boot: up to 60 s of tries
-ExecStart=/bin/sh -c 'f=/var/lib/hardening/lan-scan/mullvad-lan.restore; [ -e "$$f" ] || exit 0; i=0; while [ "$$i" -lt 30 ]; do /usr/bin/mullvad lan set block >/dev/null 2>&1; if /usr/bin/mullvad lan get 2>/dev/null | grep -q "setting: block"; then rm -f "$$f"; echo "lan-scan-restore: Mullvad local network sharing back to block"; exit 0; fi; i=$$((i + 1)); sleep 2; done; echo "lan-scan-restore: Mullvad local network sharing NOT back to block" >&2; exit 1'
+# One shell for every step (admin 84, 2026-11-29): with NoNewPrivileges, systemd's own
+# exec of /usr/sbin/nft (SELinux type iptables_exec_t) needs a domain transition that
+# NoNewPrivileges forbids -> "Permission denied" (SELINUX_ERR, not an AVC). Run from a
+# shell (bin_t, unconfined_service_t), nft runs in the caller's domain, as in
+# hostfw-noscope.service (python -> nft). Scope stop and flushes: errors ignored (no scope,
+# no hostfw table); the Mullvad step decides the exit code.
+# The daemon may still be starting at boot: up to 60 s of tries.
+ExecStart=/bin/sh -c '\
+  /usr/bin/systemctl stop "lan-scan-*.scope" >/dev/null 2>&1; \
+  for s in lan_scan4 lan_scan_cg; do \
+    if /usr/sbin/nft list table inet hostfw >/dev/null 2>&1; then \
+      /usr/sbin/nft flush set inet hostfw "$$s" || echo "lan-scan-restore: nft flush set $$s failed" >&2; \
+    fi; \
+  done; \
+  f=/var/lib/hardening/lan-scan/mullvad-lan.restore; \
+  [ -e "$$f" ] || exit 0; \
+  i=0; \
+  while [ "$$i" -lt 30 ]; do \
+    /usr/bin/mullvad lan set block >/dev/null 2>&1; \
+    if /usr/bin/mullvad lan get 2>/dev/null | grep -q "setting: block"; then \
+      rm -f "$$f"; echo "lan-scan-restore: Mullvad local network sharing back to block"; exit 0; \
+    fi; \
+    i=$$((i + 1)); sleep 2; \
+  done; \
+  echo "lan-scan-restore: Mullvad local network sharing NOT back to block" >&2; exit 1'
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
