@@ -1,0 +1,27 @@
+# lan-scan-restore: closes the LAN port scan window (tools/lan-scan.py --ports).
+# Started at boot, and by the transient timer lan-scan-safety while a scan runs.
+# - stops a scan scope left running (lan-scan-*.scope)
+# - empties hostfw's scan sets (lan_scan4, lan_scan_cg)
+# - Mullvad's local network sharing back to block, only when the marker file says
+#   lan-scan.py changed it (written before the change, removed after the change back)
+# Installed by: firewall/hostfw.sh install. Nothing to do = exits 0.
+[Unit]
+Description=lan-scan - close the LAN port scan window (Mullvad local network sharing, hostfw sets)
+Documentation=file:///usr/local/sbin/hostfw
+After=mullvad-daemon.service hostfw.service
+Wants=mullvad-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/systemctl stop lan-scan-*.scope
+ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan4
+ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan_cg
+# the daemon may still be starting at boot: up to 60 s of tries
+ExecStart=/bin/sh -c 'f=/var/lib/hardening/lan-scan/mullvad-lan.restore; [ -e "$$f" ] || exit 0; i=0; while [ "$$i" -lt 30 ]; do /usr/bin/mullvad lan set block >/dev/null 2>&1; if /usr/bin/mullvad lan get 2>/dev/null | grep -q "setting: block"; then rm -f "$$f"; echo "lan-scan-restore: Mullvad local network sharing back to block"; exit 0; fi; i=$$((i + 1)); sleep 2; done; echo "lan-scan-restore: Mullvad local network sharing NOT back to block" >&2; exit 1'
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=120s
+
+[Install]
+WantedBy=multi-user.target

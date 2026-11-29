@@ -17,6 +17,9 @@ NOSCOPE_BIN=/usr/local/sbin/hostfw-noscope
 NOSCOPE_UNIT=hostfw-noscope.service
 NOSCOPE_UNIT_DST=/etc/systemd/system/$NOSCOPE_UNIT
 NOSCOPE_STATE=/run/hostfw-noscope/state
+# LAN port scan window (tools/lan-scan.py --ports): closed at boot / by its safety timer
+SCAN_UNIT=lan-scan-restore.service
+SCAN_UNIT_DST=/etc/systemd/system/$SCAN_UNIT
 ROLLBACK=hostfw-rollback
 RUN_DIR=/run/hostfw
 DEADLINE_FILE=$RUN_DIR/rollback
@@ -460,6 +463,7 @@ cmd_status() {
     echo "router4:       $(set_elems router4)"
     echo "router_admin4: $(set_elems router_admin4)"
     echo "lan_allow4:    $(set_elems lan_allow4)"
+    echo "lan_scan4:     $(set_elems lan_scan4 2>/dev/null || echo "- (old ruleset)")  (port scan window: tools/lan-scan.py --ports)"
     echo
     cmd_counters
 }
@@ -519,7 +523,7 @@ cmd_install() {
     need_root
     local f
     for f in hostfw.nft hostfw.service nm-dispatcher/90-hostfw-sync hostfw-noscope.py \
-             hostfw-noscope.service; do
+             hostfw-noscope.service "$SCAN_UNIT"; do
         [[ -f $SELF_DIR/$f ]] || die "missing $SELF_DIR/$f (run install from the repo folder)"
     done
     install -d -m 0755 "$ETC_DIR"
@@ -533,12 +537,15 @@ cmd_install() {
     install -m 0755 "$SELF_DIR/hostfw-noscope.py" "$NOSCOPE_BIN"
     install -m 0644 "$SELF_DIR/hostfw.service" "$UNIT_DST"
     install -m 0644 "$SELF_DIR/hostfw-noscope.service" "$NOSCOPE_UNIT_DST"
+    install -m 0644 "$SELF_DIR/$SCAN_UNIT" "$SCAN_UNIT_DST"
     install -m 0755 "$SELF_DIR/nm-dispatcher/90-hostfw-sync" "$DISPATCHER_DST"
     command -v restorecon >/dev/null &&
-        restorecon -RF "$ETC_DIR" "$SBIN" "$NOSCOPE_BIN" "$UNIT_DST" "$NOSCOPE_UNIT_DST" "$DISPATCHER_DST"
+        restorecon -RF "$ETC_DIR" "$SBIN" "$NOSCOPE_BIN" "$UNIT_DST" "$NOSCOPE_UNIT_DST" "$SCAN_UNIT_DST" \
+            "$DISPATCHER_DST"
     systemctl daemon-reload
     systemctl enable hostfw.service
     systemctl enable "$NOSCOPE_UNIT"
+    systemctl enable "$SCAN_UNIT"
     [[ -f $LOCAL_FILE ]] ||
         log "WARNING: $LOCAL_FILE missing - create it from firewall/hostfw.local.example before reboot"
     log "installed. boot mode: $(cat "$MODE_FILE"), noscope: $(cat "$NOSCOPE_FILE")"
@@ -551,7 +558,8 @@ cmd_uninstall() {
     need_root
     systemctl disable --now "$NOSCOPE_UNIT" >/dev/null 2>&1 || true
     systemctl disable hostfw.service >/dev/null 2>&1 || true
-    rm -f "$UNIT_DST" "$SBIN" "$DISPATCHER_DST" "$NOSCOPE_BIN" "$NOSCOPE_UNIT_DST"
+    systemctl disable "$SCAN_UNIT" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DST" "$SBIN" "$DISPATCHER_DST" "$NOSCOPE_BIN" "$NOSCOPE_UNIT_DST" "$SCAN_UNIT_DST"
     systemctl daemon-reload
     log "uninstalled (unit, script, dispatcher). kept: $ETC_DIR (mode, local.conf)"
     log "runtime table untouched - remove with: hostfw.sh remove"

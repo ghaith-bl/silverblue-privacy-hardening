@@ -1,4 +1,5 @@
-"""tools/lan-scan.py (step 11b2b-1): refusals, ids, consent list, nmap XML, report.
+"""tools/lan-scan.py (steps 11b2b-1, 11b2b-2): refusals, ids, consent list, nmap XML,
+report; port scan: port lists, nmap argv, scan window, risky services, the whole run.
 
 Addresses: made up (10.9.8.0/24, .private-info-allow) and RFC 5737; MACs: RFC 7042
 documentation MACs, the random (locally administered) ones built at run time.
@@ -245,6 +246,314 @@ class MainTest(unittest.TestCase):
         with open(p) as f:
             self.assertEqual(f.readline(), "#!/usr/bin/python3 -IB\n")
         self.assertTrue(os.access(p, os.X_OK))
+
+
+SERVICES = ("# fake nmap-services: name port/proto frequency\n"
+            "http\t80/tcp\t0.48\nhttps\t443/tcp\t0.20\nssh\t22/tcp\t0.18\ntelnet\t23/tcp\t0.22\n"
+            "rare\t9999/tcp\t0.0001\ndomain\t53/udp\t0.21\nupnp\t1900/udp\t0.03\n"
+            "snmp\t161/udp\t0.43\nbroken\tx/udp\t0.9\n")
+
+
+def ports_xml(hosts):
+    """nmap -sS -sU -sV -O -oX output (the parts read): (ip, [(proto, port, state, name,
+    product, tunnel)], os name or None)."""
+    out = ['<?xml version="1.0"?><nmaprun scanner="nmap">']
+    for ip, ports, os_name in hosts:
+        out.append(f'<host><status state="up"/><address addr="{ip}" addrtype="ipv4"/>'
+                   f'<address addr="{GW_MAC.upper()}" addrtype="mac"/><ports>')
+        for proto, port, state, name, prod, tunnel in ports:
+            t = f' tunnel="{tunnel}"' if tunnel else ""
+            out.append(f'<port protocol="{proto}" portid="{port}"><state state="{state}"/>'
+                       f'<service name="{name}" product="{prod}"{t}/></port>')
+        out.append("</ports>")
+        if os_name:
+            out.append(f'<os><osmatch name="{os_name}" accuracy="91"/>'
+                       '<osmatch name="Other" accuracy="80"/></os>')
+        out.append("</host>")
+    out.append("</nmaprun>")
+    return "".join(out)
+
+
+PORTS = ports_xml([
+    (GW, [("tcp", 53, "open", "domain", "dnsmasq", ""), ("tcp", 80, "open", "http",
+           f"lighttpd {TV_MAC}", ""), ("udp", 1900, "open", "upnp", "", ""),
+          ("udp", 161, "open|filtered", "snmp", "", ""), ("tcp", 22, "closed", "ssh", "", "")],
+     "Linux 4.X"),
+    (TV, [("tcp", 8443, "open", "http", "", "ssl"), ("tcp", 2323, "open", "telnet", "", "")],
+     None)])
+
+
+class PortScanTest(unittest.TestCase):
+    def test_top_ports_and_spec(self):
+        self.assertEqual(LS.top_ports(SERVICES, "tcp", 3), [23, 80, 443])
+        self.assertEqual(LS.top_ports(SERVICES, "udp", 2), [53, 161])
+        quick = LS.port_spec(SERVICES, LS.PLANS["quick"])
+        self.assertEqual(quick, "T:22,23,80,443,9999,U:53,161,1900")
+        self.assertEqual(LS.port_spec(SERVICES, LS.PLANS["thorough"]), "T:1-65535,U:53,161,1900")
+        with self.assertRaises(ValueError):
+            LS.port_spec("# nothing\n", LS.PLANS["quick"])
+
+    def test_argv(self):
+        argv = LS.ports_argv("wlo1", "T:80,U:53", LS.PLANS["quick"], "/x.xml", [GW, TV])
+        self.assertEqual(argv[:6], [LS.NMAP, "-sS", "-sU", "-p", "T:80,U:53", "-sV"])
+        for opt in ("--version-light", "--osscan-limit", "-Pn", "-n", "-T4", "--send-ip"):
+            self.assertIn(opt, argv)
+        self.assertEqual(argv[argv.index("--host-timeout") + 1], "10m")
+        self.assertEqual(argv[argv.index("-e") + 1], "wlo1")
+        self.assertEqual(argv[-4:], ["-oX", "/x.xml", GW, TV])
+        t = LS.ports_argv("wlo1", "T:1-65535,U:53", LS.PLANS["thorough"], "/x.xml", [TV])
+        self.assertNotIn("--version-light", t)
+        self.assertEqual(t[t.index("--host-timeout") + 1], "40m")
+        sc = LS.scope_argv("lan-scan-1", argv)
+        self.assertEqual(sc[:7], [LS.SYSTEMD_RUN, "--quiet", "--scope", "--collect",
+                                  "--unit=lan-scan-1", "--slice=system.slice", "--"])
+        self.assertEqual(sc[sc.index("--exec-when-go") + 1:], ["--"] + argv)
+
+    def test_window_rules(self):
+        text = LS.window_rules("system.slice/lan-scan-1.scope", [GW, TV], 15)
+        self.assertEqual(text.splitlines(), [
+            'add element inet hostfw lan_scan_cg { "system.slice/lan-scan-1.scope" timeout 15m }',
+            f"add element inet hostfw lan_scan4 {{ {GW} timeout 15m, {TV} timeout 15m }}"])
+
+    def test_args(self):
+        self.assertEqual(LS.parse_args([]), ("discover", None))
+        self.assertEqual(LS.parse_args(["--ports"]), ("quick", None))
+        self.assertEqual(LS.parse_args(["--ports", GW]), ("quick", GW))
+        self.assertEqual(LS.parse_args(["--thorough", TV]), ("thorough", TV))
+        self.assertEqual(LS.parse_args(["--restore"]), ("restore", None))
+        for bad in (["--thorough"], ["--ports", "x"], ["--ports", GW, TV], ["-x"],
+                    ["--restore", "1"]):
+            self.assertIsNone(LS.parse_args(bad), bad)
+
+    def test_refuse_ports(self):
+        self.assertEqual(LS.refuse_ports("drop", True, True, "block"), "")
+        self.assertEqual(LS.refuse_ports("block", True, True, "allow"), "")
+        self.assertIn("not drop / block", LS.refuse_ports("public", True, True, "block"))
+        self.assertIn("unknown", LS.refuse_ports(None, True, True, "block"))
+        self.assertIn("old ruleset", LS.refuse_ports("drop", False, True, "block"))
+        self.assertIn(LS.RESTORE_UNIT, LS.refuse_ports("drop", True, False, "block"))
+        self.assertIn("not readable", LS.refuse_ports("drop", True, True, None))
+
+    def test_parse_ports_and_risks(self):
+        got = LS.parse_ports(PORTS)
+        gw = got[GW]
+        self.assertEqual([(o["proto"], o["port"]) for o in gw["open"]],
+                         [("tcp", 53), ("tcp", 80), ("udp", 1900)])
+        self.assertEqual(gw["maybe"], 1)
+        self.assertEqual(gw["os"], "Linux 4.X (91%)")
+        self.assertNotIn(TV_MAC.upper(), json.dumps(got))
+        self.assertIn("<mac>", gw["open"][1]["product"])
+        self.assertEqual([o["service"] for o in got[TV]["open"]], ["telnet", "https"])
+        r = LS.risks(gw)
+        self.assertEqual([x[0] for x in r], ["high", "medium"])
+        self.assertEqual(r[0][1], "udp 1900")
+        self.assertEqual(r[1][1], "tcp 80")                    # http, no https
+        tv = LS.risks(got[TV])
+        self.assertEqual([(x[0], x[1]) for x in tv], [("high", "tcp 2323")])   # by name
+
+    def test_ports_report_diff(self):
+        got = LS.parse_ports(PORTS)
+        macs = {GW: GW_MAC, TV: TV_MAC}
+        makers = {GW: "ICANN, IANA Department", TV: "Some Maker"}
+        lines, fix, keep = LS.ports_report(got, macs, KEY, GW, {}, "2026-11-29", makers)
+        text = "\n".join(lines + fix)
+        self.assertIn(f"{GW:<16} router  ICANN", text)
+        self.assertEqual(text.count("first port scan of this device"), 2)
+        self.assertIn("[high] 10.9.8.1 udp 1900: UPnP", text)
+        self.assertIn("what to do: turn UPnP off", text)
+        for mac in (GW_MAC, TV_MAC, GW_MAC.upper(), TV_MAC.upper()):
+            self.assertNotIn(mac, text + json.dumps(keep))
+        self.assertEqual(keep[LS.dev_id(KEY, GW_MAC)]["open"], ["tcp/53", "tcp/80", "udp/1900"])
+        old = {LS.dev_id(KEY, GW_MAC): {"date": "2026-11-20", "open": ["tcp/22", "tcp/53"]},
+               LS.dev_id(KEY, TV_MAC): {"date": "2026-11-20", "open": ["tcp/2323", "tcp/8443"]}}
+        lines, _, _ = LS.ports_report(got, macs, KEY, GW, old, "2026-11-29", makers)
+        text = "\n".join(lines)
+        self.assertIn("since 2026-11-20: new open tcp/80 udp/1900 | closed tcp/22", text)
+        self.assertIn("since 2026-11-20: no change", text)
+        self.assertEqual(LS.collections_count(["  [high] x", "  [info] y", "         z"]),
+                         {"high": 1, "medium": 0, "info": 1})
+
+    def test_restore_unit_and_ruleset_match(self):
+        with open(os.path.join(ROOT, "firewall", "lan-scan-restore.service")) as f:
+            unit = f.read()
+        self.assertIn(os.path.join(LS.VAR, LS.MARKER_NAME), unit)
+        for line in ("ExecStart=-/usr/bin/systemctl stop lan-scan-*.scope",
+                     "ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan4",
+                     "ExecStart=-/usr/sbin/nft flush set inet hostfw lan_scan_cg",
+                     "After=mullvad-daemon.service hostfw.service", "WantedBy=multi-user.target"):
+            self.assertIn(line, unit)
+        shell = [x for x in unit.splitlines() if x.startswith("ExecStart=/bin/sh")][0]
+        self.assertNotRegex(shell, r"(?<!\$)\$(?!\$)[a-z(]")     # every shell $ doubled for systemd
+        with open(os.path.join(ROOT, "firewall", "hostfw.nft")) as f:
+            nft = f.read()
+        self.assertIn("socket cgroupv2 level 2 @lan_scan_cg ip daddr @lan_scan4 goto "
+                      'allow_out_lan_scan comment "out_lan_scan"', nft)
+        out = nft[nft.index("chain output {"):nft.index("chain forward {")]
+        self.assertLess(out.index("@lan_scan_cg"), out.index("th dport { 53, 853 }"))
+        self.assertIn('log prefix "HFW-OUT-LAN-SCAN: "', nft)
+        self.assertTrue(LS.SCOPE_PREFIX.startswith("lan-scan-"))
+
+    def test_exec_when_go_only_nmap(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(LS.exec_when_go(["/bin/sh", "-c", "true"]), 2)
+            self.assertEqual(LS.exec_when_go([]), 2)
+
+
+class PortsMainTest(unittest.TestCase):
+    """The whole --ports run as root with fakes (nmap, nft, mullvad, systemd-run,
+    systemctl, firewall-cmd), a fake network and a fake cgroup tree."""
+
+    def setUp(self):
+        if os.geteuid() != 0:
+            self.skipTest("root only (CI: the root run)")
+        self.d = d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        self.log = os.path.join(d, "calls")
+        lan = os.path.join(d, "lan")
+        with open(lan, "w") as f:
+            f.write("block\n")
+        disc = SCAN.replace("\u00e9", "")
+        ports = PORTS
+        L = self.log
+        tools = {
+            "nmap": f"echo \"nmap $*\" >> {L}\n"
+                    "out=; p=; for a; do [ \"$p\" = -oX ] && out=$a; p=$a; done\n"
+                    "case \" $* \" in *' -sn '*) printf '%s' '" + disc + "' > \"$out\";;\n"
+                    "  *) printf '%s' '" + ports + "' > \"$out\";; esac\n",
+            "nft": f"echo \"nft $*\" >> {L}\n"
+                   f"[ \"$1\" = -f ] && cat >> {L}\n"
+                   "echo 'chain enforce { reject }'\n",
+            "mullvad": f"echo \"mullvad $*\" >> {L}\n"
+                       "case \"$1 $2\" in\n"
+                       "  'status ') echo 'Connected to relay';;\n"
+                       f"  'lan get') echo \"Local network sharing setting: $(cat {lan})\";;\n"
+                       f"  'lan set') [ -e {d}/fail-block ] && [ \"$3\" = block ] || "
+                       f"echo \"$3\" > {lan};;\n"
+                       "esac\n",
+            "systemd-run": f"echo \"systemd-run $*\" >> {L}\n"
+                           "case \" $* \" in *' -- '*) ;; *) exit 0;; esac\n"
+                           "unit=; while [ \"$1\" != -- ]; do case $1 in --unit=*) "
+                           "unit=${1#--unit=};; esac; shift; done; shift\n"
+                           f"case \" $* \" in *' --exec-when-go '*) mkdir -p "
+                           f"{d}/cg/system.slice/$unit.scope;; *) exit 0;; esac\n"
+                           "exec \"$@\"\n",
+            "systemctl": f"echo \"systemctl $*\" >> {L}\n"
+                         "[ \"$1\" = is-enabled ] && echo enabled\nexit 0\n",
+            "firewall-cmd": "echo drop\n",
+        }
+        for name, body in tools.items():
+            path = os.path.join(d, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+        for name, text in (("route", ROUTES), ("arp", ARP), ("services", SERVICES),
+                           ("unit", "[Unit]\n")):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        self.lan = lan
+        keys = ("ROUTE", "ARP", "NMAP", "NFT", "MULLVAD", "ETC", "KEY", "KNOWN", "VAR", "ask",
+                "SYSTEMD_RUN", "SYSTEMCTL", "FIREWALL_CMD", "NMAP_SERVICES", "CGROOT", "RUN_DIR",
+                "RESTORE_UNIT_FILE", "PYTHON")
+        old = {k: getattr(LS, k) for k in keys}
+        self.addCleanup(lambda: [setattr(LS, k, v) for k, v in old.items()])
+        LS.ROUTE, LS.ARP = os.path.join(d, "route"), os.path.join(d, "arp")
+        for k, n in (("NMAP", "nmap"), ("NFT", "nft"), ("MULLVAD", "mullvad"),
+                     ("SYSTEMD_RUN", "systemd-run"), ("SYSTEMCTL", "systemctl"),
+                     ("FIREWALL_CMD", "firewall-cmd"), ("NMAP_SERVICES", "services"),
+                     ("RESTORE_UNIT_FILE", "unit")):
+            setattr(LS, k, os.path.join(d, n))
+        LS.ETC = os.path.join(d, "etc")
+        LS.KEY, LS.KNOWN, LS.VAR = LS.ETC + "/k", LS.ETC + "/known", os.path.join(d, "var")
+        LS.CGROOT, LS.RUN_DIR = os.path.join(d, "cg"), os.path.join(d, "run")
+        LS.PYTHON = sys.executable
+        os.makedirs(LS.CGROOT)
+
+    def run_main(self, args, answers):
+        it = iter(answers)
+        LS.ask = lambda choices=("1", "2", "0"): next(it)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = LS.main(args)
+        return rc, out.getvalue()
+
+    def calls(self):
+        with open(self.log) as f:
+            return f.read()
+
+    def test_quick_scan_opens_and_closes(self):
+        rc, text = self.run_main(["--ports"], ["1", "1"])
+        self.assertEqual(rc, 0, text)
+        calls = self.calls()
+        # order: marker + safety timer before the change, allow, window, nmap, close
+        i_safety = calls.index("systemd-run --quiet --unit=lan-scan-safety")
+        i_allow = calls.index("mullvad lan set allow")
+        i_cg = calls.index('add element inet hostfw lan_scan_cg { "system.slice/lan-scan-')
+        i_nmap = calls.index("\nnmap -sS -sU -p T:22,23,80,443,9999,U:53,161,1900")
+        i_flush = calls.index("nft flush set inet hostfw lan_scan4")
+        i_block = calls.index("mullvad lan set block")
+        self.assertTrue(i_safety < i_allow < i_cg < i_nmap < i_flush < i_block, calls)
+        self.assertIn(f"add element inet hostfw lan_scan4 {{ {GW} timeout 15m, {PHONE} timeout 15m, "
+                      f"{TV} timeout 15m }}", calls)
+        self.assertIn("--send-ip", calls)
+        self.assertIn("systemctl stop lan-scan-safety.timer", calls)
+        with open(self.lan) as f:
+            self.assertEqual(f.read().strip(), "block")
+        self.assertFalse(os.path.exists(LS.marker_path()))
+        self.assertFalse(os.path.exists(os.path.join(LS.RUN_DIR, "lan-scan.active")))
+        with open(os.path.join(LS.RUN_DIR, "lan-scan.last")) as f:
+            last = json.loads(f.read())
+        self.assertEqual(sorted(last), ["end", "kind", "start"])
+        self.assertEqual(os.stat(os.path.join(LS.RUN_DIR, "lan-scan.last")).st_mode & 0o777, 0o644)
+        self.assertIn("Mullvad: local network sharing back to block", text)
+        self.assertIn("[high] 10.9.8.1 udp 1900", text)
+        self.assertIn("risky: 2 high | 1 medium | 0 info", text)
+        for mac in (GW_MAC, TV_MAC, RND_MAC, GW_MAC.upper(), TV_MAC.upper()):
+            self.assertNotIn(mac, text)
+        [netdir] = [n for n in os.listdir(LS.VAR) if os.path.isdir(os.path.join(LS.VAR, n))]
+        files = os.listdir(os.path.join(LS.VAR, netdir))
+        self.assertIn("ports.json", files)
+        for n in files:
+            self.assertEqual(os.stat(os.path.join(LS.VAR, netdir, n)).st_mode & 0o077, 0, n)
+        # second run: no change since the first
+        rc, text = self.run_main(["--ports", GW], ["1"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("no change", text)
+
+    def test_this_time_only_and_stop(self):
+        rc, text = self.run_main(["--ports"], ["2", "0"])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("stopped: nothing scanned, nothing changed", text)
+        self.assertNotIn("mullvad lan set", self.calls())
+        self.assertFalse(os.path.exists(LS.VAR) and os.listdir(LS.VAR))
+        rc, text = self.run_main(["--ports"], ["2", "1"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("this time only: nothing kept", text)
+        self.assertFalse(os.path.exists(LS.KNOWN))
+        self.assertEqual([n for n in os.listdir(LS.VAR) if n != LS.MARKER_NAME], [])
+
+    def test_refusals(self):
+        with open(LS.FIREWALL_CMD, "w") as f:
+            f.write("#!/bin/sh\necho public\n")
+        rc, text = self.run_main(["--ports"], [])
+        self.assertEqual(rc, 1)
+        self.assertIn("zone is public", text)
+        rc, text = self.run_main(["--ports", "192.0.2.9"], [])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("mullvad lan set", self.calls())
+
+    def test_block_fails_is_reported(self):
+        flag = os.path.join(self.d, "fail-block")
+        open(flag, "w").close()
+        sleep = LS.time.sleep
+        LS.time.sleep = lambda s: None
+        self.addCleanup(setattr, LS.time, "sleep", sleep)
+        rc, text = self.run_main(["--ports"], ["1", "1"])
+        self.assertEqual(rc, 2, text)
+        self.assertIn("NOT back to block", text)
+        self.assertTrue(os.path.exists(LS.marker_path()))         # boot unit retries
+        os.unlink(flag)
+        rc, text = self.run_main(["--restore"], [])
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(LS.marker_path()))
 
 
 if __name__ == "__main__":

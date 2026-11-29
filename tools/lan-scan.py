@@ -1,30 +1,51 @@
 #!/usr/bin/python3 -IB
-"""tools/lan-scan.py - which devices are on the network this laptop is on (step 11b2b-1).
+"""tools/lan-scan.py - which devices are on the network this laptop is on, and which of
+their ports and services are open (steps 11b2b-1, 11b2b-2).
 
-  sudo tools/lan-scan.py        find the devices (ARP), report them, compare with the last scan
+  sudo tools/lan-scan.py                    find the devices (ARP), compare with the last scan
+  sudo tools/lan-scan.py --ports [ADDR]     + quick port / service scan of every device (or one)
+  sudo tools/lan-scan.py --thorough ADDR    + full port scan of one device (all tcp ports)
+  sudo tools/lan-scan.py --restore          close a scan window left open (normally automatic)
 
-Part 1 of the LAN device scan (design 2026-11-24, docs/lan-scan.md): discovery only.
-nmap's ARP ping (`nmap -sn -PR -n -e <uplink>`) on the uplink's subnet. ARP is not IP:
-hostfw and Mullvad's kill switch (both nftables inet tables) are not in its way, so
-nothing is opened for it. Port / service scans of the devices (with a short, cgroup-bound
-hostfw window and Mullvad's LAN setting) are part 2.
+Design 2026-11-24, docs/lan-scan.md.
+
+Discovery: nmap's ARP ping (`nmap -sn -PR -n -e <uplink>`) on the uplink's subnet. ARP is
+not IP: hostfw and Mullvad's kill switch (both nftables inet tables) are not in its way,
+so nothing is opened for it.
+
+Port / service scan (--ports, --thorough): nmap runs in its own transient scope
+(system.slice/lan-scan-<stamp>.scope) and sends IP packets through the kernel
+(--send-ip), so every probe passes hostfw and Mullvad's rules. For the scan only:
+- hostfw: sets lan_scan_cg (the scope) and lan_scan4 (the devices), with a timeout, rule
+  out_lan_scan: only this scope, only to these addresses. Inbound stays as it is
+  (the uplink's firewalld zone must be drop or block: checked).
+- Mullvad: local network sharing block -> allow for the scan, back to block after it.
+  Three safety nets: try / finally (also on Ctrl-C, SIGTERM, SIGHUP), a systemd timer
+  (lan-scan-safety, window + 2 min) and lan-scan-restore.service at boot, both acting
+  on the marker file written before the change.
+Quick: tcp top 1000 + udp top 50 (nmap-services), -sV --version-light, -O --osscan-limit,
+-Pn -n -T4 --max-retries 2, --host-timeout 10m, window 15 min. Thorough (one device,
+asked again): tcp 1-65535 + udp top 200, -sV, -O, --host-timeout 40m, window 45 min.
+Report: open ports per device, services, OS guess, risky services in plain words (what
+to tell the owner), new / closed since the last port scan of the device.
 
 Only on my own network or one whose owner agrees: the first scan of a network asks
 (1 = the owner agrees, remember it; 2 = this time only; 0 = stop). Refused when: not root,
 hostfw not in enforce, Mullvad not connected, no IPv4 default route, the uplink is a
 tunnel or a bridge, the subnet is not RFC 1918 or is larger than a /22, no ARP entry for
-the router.
+the router; port scans also when: the uplink's firewalld zone is not drop / block, the
+hostfw ruleset has no scan sets (old ruleset loaded), lan-scan-restore.service is not
+installed (sudo firewall/hostfw.sh install).
 
 Privacy: no MAC address and no Wi-Fi name is printed or kept outside root-only files.
 Network id = HMAC-SHA256(key, router MAC + subnet); device id = HMAC-SHA256(key, MAC).
 Key /etc/harden-workstation/lan-scan.key (root 0600, random, made at the first run),
 consent list /etc/harden-workstation/lan-scan.known (root 0600, ids only).
 nmap's XML (has the MACs) stays in /var/lib/hardening/lan-scan/<id8>/ (root 0700),
-the device list per network (ids, addresses, makers, dates) next to it.
-"This time only" (2) keeps nothing: the XML is removed after the report, no device list.
-The report (screen) has per device: address, maker (from nmap's list) or "random MAC"
-(locally administered: phones, laptops with MAC randomization), new / known, and the
-devices gone since the last scan. Exit: 0 done, 1 refused / stopped, 2 error.
+the device list and the open ports per device (ids, addresses, makers, dates) next to it.
+"This time only" (2) keeps nothing: the XML is removed after the report, no lists.
+/run/hardening/lan-scan.active | .last (0644): start / end time of a port scan only, for
+sectop (its own scan, not an attack). Exit: 0 done, 1 refused / stopped, 2 error.
 """
 
 import datetime
@@ -35,6 +56,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -51,6 +73,26 @@ ETC = "/etc/harden-workstation"
 KEY = ETC + "/lan-scan.key"
 KNOWN = ETC + "/lan-scan.known"
 VAR = "/var/lib/hardening/lan-scan"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+SYSTEMCTL = "/usr/bin/systemctl"
+FIREWALL_CMD = "/usr/bin/firewall-cmd"
+NMAP_SERVICES = "/usr/share/nmap/nmap-services"
+PYTHON = "/usr/bin/python3"
+CGROOT = "/sys/fs/cgroup"
+RUN_DIR = "/run/hardening"
+RESTORE_UNIT = "lan-scan-restore.service"           # firewall/lan-scan-restore.service
+RESTORE_UNIT_FILE = "/etc/systemd/system/" + RESTORE_UNIT
+SAFETY = "lan-scan-safety"                          # transient timer + service
+SCOPE_PREFIX = "lan-scan-"                          # system.slice/lan-scan-<stamp>.scope
+MARKER_NAME = "mullvad-lan.restore"                 # in VAR: the unit reads the same path
+SAFE_ZONES = ("drop", "block")
+# quick: every device; thorough: one device, asked again
+PLANS = {
+    "quick": {"tcp": 1000, "udp": 50, "version": ["--version-light"],
+              "os": ["-O", "--osscan-limit"], "host_timeout": 10, "window": 15},
+    "thorough": {"tcp": 0, "udp": 200, "version": [], "os": ["-O"],
+                 "host_timeout": 40, "window": 45},
+}
 NOT_UPLINK = ("lo", "wg", "tun", "tap", "virbr", "vnet", "veth", "docker", "podman", "cni",
               "br-")
 IFNAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
@@ -219,23 +261,26 @@ def render_known(known: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def ask(tty: str = "/dev/tty", out=say) -> str:
-    """1 / 2 / 0 from the terminal, asked again up to 3 times; the question ends with a
-    newline (a line filter in front of the screen shows whole lines only)."""
+def ask(tty: str = "/dev/tty", out=say, choices=("1", "2", "0")) -> str:
+    """One of `choices` from the terminal, asked again up to 3 times; the last choice is
+    the safe answer (stop) on no answer. The question ends with a newline (a line filter
+    in front of the screen shows whole lines only)."""
+    stop = choices[-1]
+    words = ", ".join(choices[:-1]) + " or " + stop
     for _ in range(3):
-        out("type 1, 2 or 0, then Enter:")
+        out(f"type {words}, then Enter:")
         try:
             with open(tty) as t:
                 a = t.readline()
         except OSError:
-            return "0"
+            return stop
         if not a:
-            return "0"
+            return stop
         a = a.strip()
-        if a in ("1", "2", "0"):
+        if a in choices:
             return a
-        out(f"'{clean(a, 10)}' is not 1, 2 or 0")
-    return "0"
+        out(f"'{clean(a, 10)}' is not {words}")
+    return stop
 
 
 # --- nmap ---------------------------------------------------------------------------------
@@ -327,6 +372,416 @@ def report(hosts: list, key: bytes, gw: str, last: dict, today: str):
     return lines, keep
 
 
+# --- port / service scan: what is open -----------------------------------------------------
+
+# risky services, in plain words for the owner: (proto, port) or service name ->
+# (level, what it is, what to do). high = fix soon, medium = check it, info = good to know.
+RISK_PORT = {
+    ("tcp", 23): ("high", "telnet: remote login, the password crosses the network unencrypted",
+                  "turn telnet off on the device; use SSH or the device's https page"),
+    ("tcp", 21): ("high", "FTP: file transfer, passwords and files unencrypted",
+                  "turn FTP off, or use SFTP / FTPS"),
+    ("tcp", 445): ("high", "SMB file sharing open to the whole network",
+                   "turn sharing off if not used; no guest access; SMBv1 off; strong password"),
+    ("tcp", 139): ("high", "NetBIOS / old Windows file sharing",
+                   "turn it off if not used (it is only needed by very old devices)"),
+    ("tcp", 3389): ("high", "RDP: Windows remote desktop",
+                    "turn it off if not used; else Network Level Authentication, a strong "
+                    "password, updates"),
+    ("tcp", 5900): ("high", "VNC: remote desktop, often weak or no password",
+                    "turn it off if not used; else a strong password, only on this network"),
+    ("udp", 1900): ("high", "UPnP: lets any device on the network open ports on the router "
+                    "to the internet",
+                    "turn UPnP off in the router's settings (unless a game console needs it)"),
+    ("udp", 161): ("high", "SNMP: device information, the default password is often 'public'",
+                   "turn SNMP off, or change the community name"),
+    ("udp", 69): ("high", "TFTP: file transfer without any password",
+                  "turn it off"),
+    ("tcp", 1883): ("medium", "MQTT (smart home / IoT) without encryption",
+                    "use a password and TLS (port 8883), or keep it off"),
+    ("tcp", 554): ("medium", "RTSP: a camera's live video stream",
+                   "set a strong password on the camera; update its firmware"),
+    ("tcp", 7547): ("medium", "TR-069: the internet provider's remote management of the router",
+                    "normal for provider routers; keep the router's firmware updated"),
+    ("tcp", 2049): ("medium", "NFS file sharing", "turn it off if not used"),
+    ("tcp", 111): ("medium", "rpcbind (used by NFS)", "turn it off if NFS is not used"),
+    ("tcp", 3306): ("high", "MySQL / MariaDB database open to the network",
+                    "allow only local connections (bind to 127.0.0.1)"),
+    ("tcp", 5432): ("high", "PostgreSQL database open to the network",
+                    "allow only local connections (listen_addresses = localhost)"),
+    ("tcp", 6379): ("high", "Redis database, often without a password",
+                    "bind it to 127.0.0.1 and set a password"),
+    ("tcp", 27017): ("high", "MongoDB database, often without a password",
+                     "bind it to 127.0.0.1 and turn authentication on"),
+    ("tcp", 9200): ("high", "Elasticsearch, often without a password",
+                    "bind it to 127.0.0.1 and turn security on"),
+    ("tcp", 22): ("info", "SSH: remote login (encrypted)",
+                  "fine when used: password login off (keys only), kept updated"),
+}
+RISK_NAME = {   # the same services on other ports (nmap's service name)
+    "telnet": ("tcp", 23), "ftp": ("tcp", 21), "microsoft-ds": ("tcp", 445),
+    "netbios-ssn": ("tcp", 139), "ms-wbt-server": ("tcp", 3389), "vnc": ("tcp", 5900),
+    "upnp": ("udp", 1900), "snmp": ("udp", 161), "tftp": ("udp", 69), "mqtt": ("tcp", 1883),
+    "rtsp": ("tcp", 554), "mysql": ("tcp", 3306), "postgresql": ("tcp", 5432),
+    "redis": ("tcp", 6379), "mongodb": ("tcp", 27017), "ssh": ("tcp", 22),
+}
+HTTP_ONLY = ("medium", "a web page (admin page?) only over http: the password crosses the "
+             "network unencrypted",
+             "use the device's https page if it has one; change the default password; keep "
+             "the firmware updated")
+LEVEL_RANK = {"high": 0, "medium": 1, "info": 2}
+
+
+def marker_path() -> str:
+    return os.path.join(VAR, MARKER_NAME)
+
+
+def top_ports(services_text: str, proto: str, n: int) -> list:
+    """nmap-services -> the n most common ports of proto (tcp / udp), sorted by number."""
+    rows = []
+    for line in services_text.splitlines():
+        f = line.split()
+        if len(f) < 3 or line.startswith("#") or "/" not in f[1]:
+            continue
+        port, _, pr = f[1].partition("/")
+        if pr != proto:
+            continue
+        try:
+            rows.append((float(f[2]), int(port)))
+        except ValueError:
+            continue
+    rows.sort(key=lambda r: (-r[0], r[1]))
+    return sorted({p for _, p in rows[:n]})
+
+
+def port_spec(services_text: str, plan: dict) -> str:
+    """-p value: T:<ports>,U:<ports> (thorough: T:1-65535)."""
+    tcp = "1-65535" if not plan["tcp"] else \
+        ",".join(map(str, top_ports(services_text, "tcp", plan["tcp"])))
+    udp = ",".join(map(str, top_ports(services_text, "udp", plan["udp"])))
+    if not tcp or not udp:
+        raise ValueError("nmap-services: no port list")
+    return f"T:{tcp},U:{udp}"
+
+
+def ports_argv(dev: str, spec: str, plan: dict, xml_path: str, targets: list) -> list:
+    return ([NMAP, "-sS", "-sU", "-p", spec, "-sV"] + plan["version"] + plan["os"]
+            + ["-Pn", "-n", "-T4", "--max-retries", "2",
+               "--host-timeout", f"{plan['host_timeout']}m", "--send-ip", "-e", dev,
+               "-oX", xml_path] + list(targets))
+
+
+def scope_argv(unit: str, inner: list) -> list:
+    """nmap in its own transient scope (cgroup system.slice/<unit>.scope); it waits for
+    "go" on stdin, so the hostfw window holds the scope before the first packet."""
+    me = os.path.realpath(__file__)
+    return ([SYSTEMD_RUN, "--quiet", "--scope", "--collect", f"--unit={unit}",
+             "--slice=system.slice", "--", PYTHON, "-IB", me, "--exec-when-go",
+             "--"] + inner)
+
+
+def exec_when_go(argv: list) -> int:
+    """Inside the scope: wait for "go" (the window is open), then become nmap."""
+    if not argv or not os.path.isabs(argv[0]) or os.path.basename(argv[0]) != "nmap":
+        print("lan-scan: --exec-when-go runs nmap only", file=sys.stderr)
+        return 2
+    line = sys.stdin.readline()
+    if line.strip() != "go":
+        return 1
+    fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(fd, 0)
+    os.execv(argv[0], argv)
+    return 2                                        # not reached
+
+
+def window_rules(cg_path: str, hosts: list, minutes: int) -> str:
+    t = f"timeout {int(minutes)}m"
+    return (f'add element inet hostfw lan_scan_cg {{ "{cg_path}" {t} }}\n'
+            f"add element inet hostfw lan_scan4 {{ " + ", ".join(f"{h} {t}" for h in hosts)
+            + " }\n")
+
+
+def nft_stdin(text: str) -> int:
+    try:
+        return subprocess.run([NFT, "-f", "-"], input=text, text=True, capture_output=True,
+                              timeout=15, env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
+                              ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 127
+
+
+def mullvad_lan():
+    """Mullvad's local network sharing: 'allow' / 'block' / None (not readable)."""
+    rc, out = _cmd([MULLVAD, "lan", "get"])
+    m = re.search(r"setting:\s*(allow|block)\b", out) if rc == 0 else None
+    return m.group(1) if m else None
+
+
+def uplink_zone(dev: str):
+    """The firewalld zone of the uplink (its own, else the default zone), None unknown."""
+    rc, out = _cmd([FIREWALL_CMD, f"--get-zone-of-interface={dev}"])
+    zone = out.strip() if rc == 0 else ""
+    if not zone:
+        rc, out = _cmd([FIREWALL_CMD, "--get-default-zone"])
+        zone = out.strip() if rc == 0 else ""
+    return clean(zone, 30) or None
+
+
+def scan_sets_loaded() -> bool:
+    return all(_cmd([NFT, "list", "set", "inet", "hostfw", n])[0] == 0
+               for n in ("lan_scan4", "lan_scan_cg"))
+
+
+def restore_unit_ok() -> bool:
+    rc, out = _cmd([SYSTEMCTL, "is-enabled", RESTORE_UNIT])
+    return os.path.exists(RESTORE_UNIT_FILE) and out.strip() == "enabled"
+
+
+def refuse_ports(zone, sets_loaded: bool, unit_ok: bool, lan_state) -> str:
+    """Why no port scan now (on top of refuse()), '' = fine."""
+    if zone not in SAFE_ZONES:
+        return (f"the uplink's firewalld zone is {zone or 'unknown'}, not drop / block: "
+                "new connections from the LAN to this laptop would not be dropped")
+    if not sets_loaded:
+        return "hostfw has no scan sets: old ruleset (sudo systemctl reload hostfw.service)"
+    if not unit_ok:
+        return f"{RESTORE_UNIT} is not installed / enabled (sudo firewall/hostfw.sh install)"
+    if lan_state is None:
+        return "Mullvad's local network sharing setting is not readable (mullvad lan get)"
+    return ""
+
+
+def write_public(path: str, text: str) -> None:
+    """/run/hardening/*: 0644, for sectop (times only)."""
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    write_root(path, text, 0o644)
+
+
+def safety_start(minutes: int) -> int:
+    for u in (SAFETY + ".timer", SAFETY + ".service"):
+        _cmd([SYSTEMCTL, "stop", u])
+        _cmd([SYSTEMCTL, "reset-failed", u])
+    rc, _ = _cmd([SYSTEMD_RUN, "--quiet", f"--unit={SAFETY}", f"--on-active={int(minutes)}m",
+                  "--timer-property=AccuracySec=5s",
+                  "--description=lan-scan safety net: close the scan window",
+                  SYSTEMCTL, "start", RESTORE_UNIT])
+    return rc
+
+
+def close_window(scope=None) -> list:
+    """Back to normal: the scan's scope stopped, both scan sets empty, Mullvad's local
+    network sharing back to block when the marker says this tool changed it, the safety
+    timer stopped. -> problems (empty = all fine)."""
+    bad = []
+    if scope:
+        _cmd([SYSTEMCTL, "stop", scope])
+    else:
+        _cmd([SYSTEMCTL, "stop", SCOPE_PREFIX + "*.scope"])
+    for n in ("lan_scan4", "lan_scan_cg"):
+        rc, _ = _cmd([NFT, "flush", "set", "inet", "hostfw", n])
+        if rc != 0 and hostfw_loaded():
+            bad.append(f"nft flush set {n} failed")
+    if os.path.exists(marker_path()):
+        for i in range(5):
+            _cmd([MULLVAD, "lan", "set", "block"])
+            if mullvad_lan() == "block":
+                os.unlink(marker_path())
+                say("Mullvad: local network sharing back to block")
+                break
+            time.sleep(1 + i)
+        else:
+            bad.append("Mullvad's local network sharing is NOT back to block: "
+                       "mullvad lan set block (the boot check retries)")
+    _cmd([SYSTEMCTL, "stop", SAFETY + ".timer"])
+    return bad
+
+
+def hostfw_loaded() -> bool:
+    return _cmd([NFT, "list", "table", "inet", "hostfw"])[0] == 0
+
+
+def run_scoped(argv: list, unit: str, hosts: list, window: int, timeout: int,
+               every: int = 15) -> int:
+    """nmap (argv) in scope <unit>: start, wait for the cgroup, open the hostfw window for
+    it, say go, wait (a line every `every` s, killed after `timeout` s). nmap's screen
+    output is thrown away (MACs); its stderr: 5 lines, MACs masked."""
+    cg_rel = f"system.slice/{unit}.scope"
+    say("  " + " ".join(argv[:4]) + " <ports> " + " ".join(argv[5:-len(hosts) - 2])
+        + " -oX <root-only file> " + " ".join(hosts))
+    err_f = tempfile.TemporaryFile()
+    p = subprocess.Popen(scope_argv(unit, argv), stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=err_f,
+                         env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
+    t0 = time.monotonic()
+    while not os.path.isdir(os.path.join(CGROOT, cg_rel)):
+        if p.poll() is not None or time.monotonic() - t0 > 15:
+            p.kill()
+            p.wait()
+            say(f"  scope {unit}.scope did not start")
+            return 2
+        time.sleep(0.1)
+    if nft_stdin(window_rules(cg_rel, hosts, window)) != 0:
+        p.kill()
+        p.wait()
+        say("  hostfw window: nft add element failed")
+        return 2
+    say(f"  hostfw window open: {cg_rel} -> {len(hosts)} address(es), closes by itself "
+        f"after {window} min")
+    try:
+        p.stdin.write(b"go\n")
+        p.stdin.close()
+    except OSError:
+        pass
+    nxt = every
+    while p.poll() is None:
+        time.sleep(0.5)
+        el = time.monotonic() - t0
+        if el >= nxt:
+            say(f"  ... nmap running {int(el // 60)} min {int(el % 60)} s")
+            nxt += every
+        if el > timeout:
+            p.kill()
+            say(f"  nmap killed after {timeout} s")
+    err_f.seek(0)
+    err = err_f.read(1 << 16).decode("utf-8", "replace")
+    err_f.close()
+    for line in err.splitlines()[:5]:
+        say("  nmap: " + clean(ANY_MAC.sub("<mac>", line), 160))
+    return p.returncode
+
+
+def parse_ports(text: str) -> dict:
+    """nmap -oX of a port scan -> {ip: {"open": [{proto, port, service, product}],
+    "maybe": n open|filtered udp, "os": best guess or ""}}; printable ASCII, no MACs."""
+    root = ET.fromstring(text)
+    out = {}
+    for h in root.iter("host"):
+        ip = None
+        for a in h.findall("address"):
+            if a.get("addrtype") == "ipv4":
+                try:
+                    ip = str(ipaddress.IPv4Address(a.get("addr", "")))
+                except ValueError:
+                    ip = None
+        if not ip:
+            continue
+        rec = {"open": [], "maybe": 0, "os": ""}
+        for pt in h.iter("port"):
+            st = pt.find("state")
+            state = st.get("state") if st is not None else ""
+            proto = pt.get("protocol")
+            try:
+                port = int(pt.get("portid", ""))
+            except ValueError:
+                continue
+            if proto not in ("tcp", "udp"):
+                continue
+            if state == "open|filtered":
+                rec["maybe"] += 1
+                continue
+            if state != "open":
+                continue
+            sv = pt.find("service")
+            name = prod = ""
+            if sv is not None:
+                name = sv.get("name") or ""
+                prod = " ".join(x for x in (sv.get("product"), sv.get("version")) if x)
+                if sv.get("tunnel") == "ssl" and name in ("http", "https"):
+                    name = "https"
+            rec["open"].append({"proto": proto, "port": port,
+                                "service": clean(ANY_MAC.sub("<mac>", name), 20),
+                                "product": clean(ANY_MAC.sub("<mac>", prod), 40)})
+        best = None
+        for m in h.iter("osmatch"):
+            try:
+                acc = int(m.get("accuracy", "0"))
+            except ValueError:
+                acc = 0
+            if best is None or acc > best[0]:
+                best = (acc, m.get("name") or "")
+        if best and best[1]:
+            rec["os"] = f"{clean(ANY_MAC.sub('<mac>', best[1]), 50)} ({best[0]}%)"
+        rec["open"].sort(key=lambda o: (o["proto"], o["port"]))
+        out[ip] = rec
+    return out
+
+
+def risks(rec: dict) -> list:
+    """-> [(level, "tcp 23", what, do)] for one device, worst first."""
+    out, seen, web, tls = [], set(), False, False
+    for o in rec["open"]:
+        key = (o["proto"], o["port"])
+        r = RISK_PORT.get(key)
+        if r is None and o["service"] in RISK_NAME:
+            r = RISK_PORT[RISK_NAME[o["service"]]]
+        if o["service"] in ("http", "http-proxy", "http-alt"):
+            web = True
+        if o["service"] == "https" or o["port"] == 443:
+            tls = True
+        if r and (r[1], o["proto"]) not in seen:
+            seen.add((r[1], o["proto"]))
+            out.append((r[0], f"{o['proto']} {o['port']}", r[1], r[2]))
+    if web and not tls:
+        ports = ", ".join(str(o["port"]) for o in rec["open"]
+                          if o["service"] in ("http", "http-proxy", "http-alt"))
+        out.append((HTTP_ONLY[0], f"tcp {ports}", HTTP_ONLY[1], HTTP_ONLY[2]))
+    out.sort(key=lambda r: LEVEL_RANK[r[0]])
+    return out
+
+
+def ports_report(scanned: dict, macs: dict, key: bytes, gw: str, last: dict, today: str,
+                 makers: dict):
+    """-> (lines, risk lines, new port list per device id). macs / makers: ip -> MAC /
+    maker from the discovery; last / new: {device id: {"date", "open": ["tcp/53", ..]}}."""
+    lines, fix, keep = [], [], {}
+    for ip in sorted(scanned, key=ipaddress.IPv4Address):
+        rec = scanned[ip]
+        role = "router" if ip == gw else ""
+        head = f"  {ip:<16} {role:<7} {clean(makers.get(ip, ''), 28):<28}"
+        lines.append(head + (f" os: {rec['os']}" if rec["os"] else " os: not known"))
+        if not rec["open"]:
+            lines.append("    no open port found" + (f" ({rec['maybe']} udp open|filtered: "
+                                                     "no answer, not known)" if rec["maybe"]
+                                                     else ""))
+        for o in rec["open"]:
+            lines.append(f"    {o['proto']} {o['port']:<6} {o['service']:<16} {o['product']}")
+        if rec["open"] and rec["maybe"]:
+            lines.append(f"    + {rec['maybe']} udp open|filtered (no answer: not known)")
+        mac = macs.get(ip)
+        did = dev_id(key, mac) if mac else None
+        now = sorted(f"{o['proto']}/{o['port']}" for o in rec["open"])
+        old = last.get(did) if did and isinstance(last.get(did), dict) else None
+        if old is not None and isinstance(old.get("open"), list):
+            new = [x for x in now if x not in old["open"]]
+            gone = [x for x in old["open"] if x not in now]
+            when = clean(old.get("date", "?"), 10)
+            if new or gone:
+                lines.append(f"    since {when}: new open " + (" ".join(new) or "-")
+                             + " | closed " + (" ".join(gone) or "-"))
+            else:
+                lines.append(f"    since {when}: no change")
+        elif did:
+            lines.append("    first port scan of this device")
+        if did:
+            keep[did] = {"date": today, "open": now}
+        for level, where, what, do in risks(rec):
+            fix.append(f"  [{level}] {ip} {where}: {what}")
+            fix.append(f"         what to do: {do}")
+    return lines, fix, keep
+
+
+def with_signals(fn):
+    """SIGTERM / SIGHUP -> SystemExit, so the window is closed in `finally` too."""
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return fn()
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
 # --- main ---------------------------------------------------------------------------------
 
 def _cmd(argv: list) -> tuple:
@@ -348,30 +803,81 @@ def vpn_connected() -> bool:
     return rc == 0 and out.lstrip().startswith("Connected")
 
 
+USAGE = ("usage: sudo tools/lan-scan.py [--ports [ADDRESS] | --thorough ADDRESS | --restore]\n"
+         "  (none)              the devices on this network (ARP discovery)\n"
+         "  --ports [ADDRESS]   + quick port / service scan of every device, or one\n"
+         "  --thorough ADDRESS  + full port scan of one device (all tcp ports, up to 45 min)\n"
+         "  --restore           close a scan window left open (Mullvad, hostfw sets)")
+
+
+def parse_args(argv: list):
+    """-> (mode, address or None) or None on a usage error. mode: discover / quick /
+    thorough / restore."""
+    if not argv:
+        return "discover", None
+    if argv == ["--restore"]:
+        return "restore", None
+    if argv[0] in ("--ports", "--thorough") and len(argv) <= 2:
+        addr = argv[1] if len(argv) == 2 else None
+        if argv[0] == "--thorough" and addr is None:
+            return None
+        if addr is not None:
+            try:
+                addr = str(ipaddress.IPv4Address(addr))
+            except ValueError:
+                return None
+        return ("quick" if argv[0] == "--ports" else "thorough"), addr
+    return None
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv:
-        print("usage: sudo tools/lan-scan.py   (no options: discovery of this network)",
-              file=sys.stderr)
+    if argv[:1] == ["--exec-when-go"] and argv[1:2] == ["--"]:
+        return exec_when_go(argv[2:])
+    parsed = parse_args(argv)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
         return 2
+    mode, addr = parsed
     if os.geteuid() != 0:
         print("lan-scan: run with sudo (nmap's ARP ping needs root)", file=sys.stderr)
         return 2
     os.umask(0o077)
-    for tool in (NMAP, NFT, MULLVAD):
+    if mode == "restore":
+        bad = close_window()
+        for b in bad:
+            say(f"FAIL: {b}")
+        say("restore: done" if not bad else "restore: NOT complete")
+        return 0 if not bad else 2
+    tools = (NMAP, NFT, MULLVAD) + ((SYSTEMD_RUN, SYSTEMCTL, FIREWALL_CMD, NMAP_SERVICES)
+                                    if mode != "discover" else ())
+    for tool in tools:
         if not os.path.exists(tool):
             say(f"lan-scan: {tool} missing")
             return 2
-    say(f"== lan-scan (discovery)  {datetime.datetime.now().isoformat(timespec='seconds')}")
+    say(f"== lan-scan ({'discovery' if mode == 'discover' else mode + ' port scan'})  "
+        f"{datetime.datetime.now().isoformat(timespec='seconds')}")
     with open(ROUTE) as f:
         up = uplink(f.read())
     with open(ARP) as f:
         gw_mac = arp_mac(f.read(), up[1], up[0]) if up else None
     why = refuse(up, hostfw_enforce(), vpn_connected(), gw_mac)
+    lan_state = None
+    if not why and mode != "discover":
+        if os.path.exists(marker_path()):
+            say("a scan window was left open: closing it first")
+            for b in close_window():
+                say(f"STOP: {b}")
+                return 2
+        lan_state = mullvad_lan()
+        why = refuse_ports(uplink_zone(up[0]), scan_sets_loaded(), restore_unit_ok(), lan_state)
     if why:
         say(f"STOP: {why}")
         return 1
     dev, gw, subnet = up
+    if addr is not None and ipaddress.IPv4Address(addr) not in subnet:
+        say(f"STOP: {addr} is not in this network ({subnet})")
+        return 1
     os.makedirs(ETC, mode=0o755, exist_ok=True)
     try:
         key = load_key(KEY)
@@ -390,7 +896,7 @@ def main(argv=None) -> int:
         say("This network is not on the consent list. Scan only your own network, or one")
         say("whose owner agrees (a scan of someone else's network can be against the law).")
         say("  1  yes, the owner agrees: scan, and remember this network")
-        say("  2  yes, this time only")
+        say("  2  yes, this time only (best for someone else's network: nothing kept)")
         say("  0  stop, scan nothing")
         a = ask()
         if a == "0":
@@ -407,6 +913,14 @@ def main(argv=None) -> int:
         os.chmod(VAR, 0o700)
     else:
         d = tempfile.mkdtemp(prefix="lan-scan-")       # this time only: removed below
+    try:
+        return _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state)
+    finally:
+        if not keep_files:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     xml_path = os.path.join(d, f"{stamp}-discovery.xml")
     say(f"== discovery: ARP ping of {subnet} (about 5-30 s)")
@@ -421,9 +935,6 @@ def main(argv=None) -> int:
     except (OSError, ET.ParseError) as e:
         say(f"STOP: nmap's XML: {e}")
         return 2
-    finally:
-        if not keep_files:
-            shutil.rmtree(d, ignore_errors=True)
     state_path = os.path.join(d, "devices.json")
     try:
         last = json.loads(read_text(state_path) or "{}") if keep_files else {}
@@ -437,13 +948,144 @@ def main(argv=None) -> int:
     new = sum(1 for line in lines if line.endswith("NEW"))
     gone = sum(1 for line in lines if " gone " in line)
     say(f"new since the last scan: {new} | gone: {gone}")
+    if keep_files:
+        write_root(state_path, json.dumps(keep, indent=1, sort_keys=True) + "\n")
+        write_root(os.path.join(d, f"{stamp}-report.txt"), "\n".join(lines) + "\n")
+    if mode == "discover":
+        say("this time only: nothing kept" if not keep_files else
+            f"kept (root only): {d}/  (nmap XML with MACs, device list, report)")
+        return 0
+    targets = [h["ip"] for h in hosts if h["mac"]]
+    if addr is not None:
+        if addr not in targets:
+            say(f"STOP: {addr} did not answer the ARP ping (not up, or this laptop)")
+            return 1
+        targets = [addr]
+    if not targets:
+        say("no device to scan (only this laptop answered)")
+        return 0
+    return with_signals(lambda: _ports(mode, targets, hosts, d, keep_files, key, dev, gw,
+                                       today, lan_state, stamp))
+
+
+def _ports(mode, targets, hosts, d, keep_files, key, dev, gw, today, lan_state, stamp) -> int:
+    plan = PLANS[mode]
+    try:
+        with open(NMAP_SERVICES, encoding="utf-8", errors="replace") as f:
+            spec = port_spec(f.read(), plan)
+    except (OSError, ValueError) as e:
+        say(f"STOP: {e}")
+        return 2
+    window = plan["window"]
+    n_tcp = "all 65535" if not plan["tcp"] else f"top {plan['tcp']}"
+    say(f"== {mode} port scan of {len(targets)} device(s): tcp {n_tcp} + udp top "
+        f"{plan['udp']}, services, OS guess (up to {plan['host_timeout']} min per device)")
+    say("for the scan only, and back after it (also on Ctrl-C, an error, a reboot):")
+    if lan_state == "block":
+        say("  Mullvad: local network sharing block -> allow. Internet traffic stays in the")
+        say("    tunnel; the VPN is not turned off. Safety timer: back to block after "
+            f"{window + 2} min at the latest")
+    else:
+        say("  Mullvad: local network sharing is already allow (your setting): not changed")
+    say(f"  hostfw: only this scan, only to {', '.join(targets)}; closes by itself after "
+        f"{window} min")
+    say("  inbound: not changed (firewalld zone drop: nothing new from the LAN gets in)")
+    if mode == "thorough":
+        say("  thorough: all tcp ports of one device, can take up to 45 min")
+    say("  1  go")
+    say("  0  stop, scan nothing")
+    if ask(choices=("1", "0")) != "1":
+        say("stopped: nothing scanned, nothing changed")
+        return 1
+    unit = f"{SCOPE_PREFIX}{stamp}"
+    xml_path = os.path.join(d, f"{stamp}-{mode}-ports.xml")
+    t_start = int(time.time())
+    bad = []
+    rc = 2
+    try:
+        if lan_state == "block":
+            os.makedirs(VAR, mode=0o700, exist_ok=True)     # "this time only" made none
+            os.chmod(VAR, 0o700)
+            write_root(marker_path(), f"block {t_start}\n")
+            if safety_start(window + 2) != 0:
+                say("STOP: the safety timer did not start: nothing changed")
+                os.unlink(marker_path())
+                return 2
+            _cmd([MULLVAD, "lan", "set", "allow"])
+            if mullvad_lan() != "allow":
+                say("STOP: Mullvad's local network sharing did not change to allow")
+                return 2
+            say("Mullvad: local network sharing allow (for the scan)")
+        write_public(os.path.join(RUN_DIR, "lan-scan.active"),
+                     json.dumps({"start": t_start, "until": t_start + 60 * (window + 2),
+                                 "kind": mode}) + "\n")
+        say(f"== nmap ({time.strftime('%H:%M:%S')})")
+        rc = run_scoped(ports_argv(dev, spec, plan, xml_path, targets), unit, targets,
+                        window, 60 * window)
+    except KeyboardInterrupt:
+        say("stopped (Ctrl-C)")
+        rc = 130
+    finally:
+        bad = close_window(f"{unit}.scope")
+        t_end = int(time.time())
+        try:
+            os.unlink(os.path.join(RUN_DIR, "lan-scan.active"))
+        except FileNotFoundError:
+            pass
+        write_public(os.path.join(RUN_DIR, "lan-scan.last"),
+                     json.dumps({"start": t_start, "end": t_end, "kind": mode}) + "\n")
+        say(f"window closed: hostfw scan sets empty, scope stopped ({t_end - t_start} s)")
+        for b in bad:
+            say(f"FAIL: {b}")
+    if bad:
+        return 2
+    if rc != 0:
+        say(f"STOP: nmap exit {rc}")
+        return 2
+    try:
+        os.chmod(xml_path, 0o600)
+        with open(xml_path, encoding="utf-8", errors="replace") as f:
+            scanned = parse_ports(f.read())
+    except (OSError, ET.ParseError) as e:
+        say(f"STOP: nmap's XML: {e}")
+        return 2
+    ports_path = os.path.join(d, "ports.json")
+    try:
+        last = json.loads(read_text(ports_path) or "{}") if keep_files else {}
+    except (ValueError, OSError):
+        last = {}
+    macs = {h["ip"]: h["mac"] for h in hosts if h["mac"]}
+    makers = {h["ip"]: ("random MAC" if random_mac(h["mac"]) else (h["vendor"] or "unknown maker"))
+              for h in hosts if h["mac"]}
+    lines, fix, keep = ports_report(scanned, macs, key, gw, last if isinstance(last, dict)
+                                    else {}, today, makers)
+    say(f"== open ports: {sum(len(r['open']) for r in scanned.values())} on "
+        f"{len(scanned)} device(s)")
+    for line in lines:
+        say(line)
+    say("== what to fix, in plain words (to tell the network's owner)")
+    for line in fix or ["  nothing risky found in the scanned ports"]:
+        say(line)
+    levels = collections_count(fix)
+    say(f"risky: {levels['high']} high | {levels['medium']} medium | {levels['info']} info")
     if not keep_files:
         say("this time only: nothing kept")
         return 0
-    write_root(state_path, json.dumps(keep, indent=1, sort_keys=True) + "\n")
-    write_root(os.path.join(d, f"{stamp}-report.txt"), "\n".join(lines) + "\n")
-    say(f"kept (root only): {d}/  (nmap XML with MACs, device list, report)")
+    old = last if isinstance(last, dict) else {}
+    write_root(ports_path, json.dumps({**old, **keep}, indent=1, sort_keys=True) + "\n")
+    write_root(os.path.join(d, f"{stamp}-{mode}-ports-report.txt"),
+               "\n".join(lines + [""] + fix) + "\n")
+    say(f"kept (root only): {d}/  (nmap XML, open ports per device, report)")
     return 0
+
+
+def collections_count(fix: list) -> dict:
+    n = {"high": 0, "medium": 0, "info": 0}
+    for line in fix:
+        m = re.match(r"\s+\[(high|medium|info)\]", line)
+        if m:
+            n[m.group(1)] += 1
+    return n
 
 
 if __name__ == "__main__":

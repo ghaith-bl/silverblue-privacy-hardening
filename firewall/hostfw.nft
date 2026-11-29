@@ -108,6 +108,22 @@ table inet hostfw {
 		comment "GNOME Shell's cgroup (apps without their own scope land there); filled by: hostfw-noscope"
 	}
 
+	# LAN port / service scan (tools/lan-scan.py --ports): a short window for the scan's
+	# own transient scope (system.slice/lan-scan-<stamp>.scope, level 2) to the devices
+	# found on this network. Both sets fill per scan with a timeout (the window closes by
+	# itself), lan-scan.py and lan-scan-restore.service flush them at the end.
+	set lan_scan4 {
+		type ipv4_addr
+		flags timeout
+		comment "LAN devices under a port scan; filled by: tools/lan-scan.py --ports"
+	}
+
+	set lan_scan_cg {
+		typeof socket cgroupv2 level 2
+		flags timeout
+		comment "the port scan's own scope (system.slice/lan-scan-*.scope); filled by: tools/lan-scan.py --ports"
+	}
+
 	set lan6 {
 		type ipv6_addr
 		flags interval
@@ -122,6 +138,7 @@ table inet hostfw {
 	counter out_vpn_api      { comment "Mullvad daemon API on uplink, root tcp/443 (allowed)" }
 	counter out_router_admin { comment "router web UI while open (allowed)" }
 	counter out_lan_allow    { comment "explicit LAN exceptions (allowed)" }
+	counter out_lan_scan     { comment "LAN port scan: the scan's own scope to the devices under scan (allowed, logged)" }
 	counter out_new          { comment "new host flows via tunnel (allowed, logged)" }
 	counter fwd_vm_new       { comment "new VM flows via tunnel (allowed, logged)" }
 	counter out_dns        { comment "DNS / DoT outside the VPN resolver" }
@@ -230,6 +247,12 @@ table inet hostfw {
 		accept
 	}
 
+	chain allow_out_lan_scan {
+		counter name "out_lan_scan"
+		limit rate 10/minute burst 20 packets log prefix "HFW-OUT-LAN-SCAN: " level info flags skuid
+		accept
+	}
+
 	# ---------- new flows via tunnel: allow + log (audit, sectop) ----------
 	# ct new = packets before the first reply: 1 per TCP connect, 1+ per UDP flow.
 	# same verdict as out_trusted / fwd_vm_vpn, logging only.
@@ -291,6 +314,11 @@ table inet hostfw {
 
 		# new flows from GNOME Shell's cgroup: count + log, reject in its own enforce mode
 		socket cgroupv2 level 5 @noscope_cg jump deny_out_noscope comment "out_noscope"
+
+		# LAN port scan window (lan-scan.py --ports): only the scan's own scope, only to
+		# the devices under scan, IPv4. Before the never-leave rules: a scan probes 53,
+		# 139, 445 ... on purpose. Empty sets (no scan) = no match.
+		socket cgroupv2 level 2 @lan_scan_cg ip daddr @lan_scan4 goto allow_out_lan_scan comment "out_lan_scan"
 
 		# never leave (any interface)
 		meta l4proto { tcp, udp } th dport { 53, 853 } oifname @if_vpn ip daddr @vpn_dns4 counter name "out_dns_vpn" accept comment "out_dns_vpn"
