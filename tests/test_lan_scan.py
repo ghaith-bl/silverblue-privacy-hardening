@@ -378,18 +378,19 @@ class PortScanTest(unittest.TestCase):
             unit = f.read()
         self.assertIn(os.path.join(LS.VAR, LS.MARKER_NAME), unit)
         execs = [x for x in unit.splitlines() if x.startswith("ExecStart")]
-        # one shell for all steps: systemd's own exec of nft fails under NoNewPrivileges
-        # (SELinux transition to iptables_t, admin 84)
+        # one shell for all steps, no NoNewPrivileges: the shell runs as initrc_t and its
+        # exec of nft is a transition to iptables_t, forbidden under NoNewPrivileges
+        # (admin 84 for systemd's own exec, admin 94 AVC nnp_transition for the shell)
         self.assertEqual(len(execs), 1)
         self.assertTrue(execs[0].startswith("ExecStart=/bin/sh -c '"))
-        body = unit[unit.index("ExecStart="):unit.index("\nNoNewPrivileges=yes")]
+        body = unit[unit.index("ExecStart="):unit.index("\nProtectHome=yes")]
         for part in ('/usr/bin/systemctl stop "lan-scan-*.scope"',
                      '/usr/sbin/nft flush set inet hostfw "$$s"', "for s in lan_scan4 lan_scan_cg",
-                     "/usr/bin/mullvad lan set block"):
+                     '"$$rc" -ge 126', "cannot run nft", "/usr/bin/mullvad lan set block"):
             self.assertIn(part, body)
-        for line in ("After=mullvad-daemon.service hostfw.service", "WantedBy=multi-user.target",
-                     "NoNewPrivileges=yes"):
+        for line in ("After=mullvad-daemon.service hostfw.service", "WantedBy=multi-user.target"):
             self.assertIn(line, unit)
+        self.assertNotIn("\nNoNewPrivileges=", unit)
         shell = body.replace("\\\n", " ")
         self.assertNotRegex(shell, r"(?<!\$)\$(?!\$)[a-z(]")     # every shell $ doubled for systemd
         with open(os.path.join(ROOT, "firewall", "hostfw.nft")) as f:

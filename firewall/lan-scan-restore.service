@@ -13,20 +13,27 @@ Wants=mullvad-daemon.service
 
 [Service]
 Type=oneshot
-# One shell for every step (admin 84, 2026-11-29): with NoNewPrivileges, systemd's own
-# exec of /usr/sbin/nft (SELinux type iptables_exec_t) needs a domain transition that
-# NoNewPrivileges forbids -> "Permission denied" (SELINUX_ERR, not an AVC). Run from a
-# shell (bin_t, unconfined_service_t), nft runs in the caller's domain, as in
-# hostfw-noscope.service (python -> nft). Scope stop and flushes: errors ignored (no scope,
-# no hostfw table); the Mullvad step decides the exit code.
+# One shell for every step. No NoNewPrivileges (host 2026-12-01, admin 94): systemd
+# starts /bin/sh (shell_exec_t) as initrc_t, and initrc_t -> /usr/sbin/nft
+# (iptables_exec_t) is a domain transition to iptables_t, which NoNewPrivileges forbids
+# (AVC nnp_transition, 4 at every boot). The nft steps were silently skipped: the failed
+# `nft list table` looked like "no hostfw table". (admin 84's note "nft runs in the shell's
+# domain" was wrong: that holds for python, bin_t -> unconfined_service_t, as in
+# hostfw-noscope.service, not for a shell.) Without NoNewPrivileges nft runs in its own
+# confined domain iptables_t. Root oneshot, no setuid program used.
+# nft that cannot run (exit 126 / 127) is logged; no table (exit 1) is not an error.
+# Scope stop: errors ignored (no scope). The Mullvad step decides the exit code.
 # The daemon may still be starting at boot: up to 60 s of tries.
 ExecStart=/bin/sh -c '\
   /usr/bin/systemctl stop "lan-scan-*.scope" >/dev/null 2>&1; \
-  for s in lan_scan4 lan_scan_cg; do \
-    if /usr/sbin/nft list table inet hostfw >/dev/null 2>&1; then \
+  /usr/sbin/nft list table inet hostfw >/dev/null 2>&1; rc=$$?; \
+  if [ "$$rc" -eq 0 ]; then \
+    for s in lan_scan4 lan_scan_cg; do \
       /usr/sbin/nft flush set inet hostfw "$$s" || echo "lan-scan-restore: nft flush set $$s failed" >&2; \
-    fi; \
-  done; \
+    done; \
+  elif [ "$$rc" -ge 126 ]; then \
+    echo "lan-scan-restore: cannot run nft (exit $$rc): hostfw scan sets not flushed" >&2; \
+  fi; \
   f=/var/lib/hardening/lan-scan/mullvad-lan.restore; \
   [ -e "$$f" ] || exit 0; \
   i=0; \
@@ -38,7 +45,6 @@ ExecStart=/bin/sh -c '\
     i=$$((i + 1)); sleep 2; \
   done; \
   echo "lan-scan-restore: Mullvad local network sharing NOT back to block" >&2; exit 1'
-NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
 TimeoutStartSec=120s

@@ -109,11 +109,14 @@ independent ways back:
 
 A marker file (`/var/lib/hardening/lan-scan/mullvad-lan.restore`, root 0600) is written
 before the change and removed only after `mullvad lan get` reports `block` again; the
-unit acts only when it exists. All of the unit's steps run in one `/bin/sh -c`: with
-`NoNewPrivileges=yes`, systemd's own exec of `/usr/sbin/nft` needs an SELinux domain
-transition (to `iptables_t`) that NoNewPrivileges forbids; the first version failed so
-("Permission denied", logged as `SELINUX_ERR`, not as an AVC). From the shell, nft runs
-in the shell's domain, as in `hostfw-noscope.service`. The hostfw sets need no such care: they expire by
+unit acts only when it exists. All of the unit's steps run in one `/bin/sh -c`, and the
+unit has no `NoNewPrivileges`: systemd starts the shell as `initrc_t`, and its exec of
+`/usr/sbin/nft` is a domain transition to `iptables_t` that NoNewPrivileges forbids. A
+first version (systemd's own exec of nft) failed with "Permission denied" (`SELINUX_ERR`,
+admin 84); the one-shell version with NoNewPrivileges still failed, as an AVC
+`nnp_transition` at every boot, and the nft steps were skipped without a word (admin 94,
+2026-12-01). Now nft runs in its own confined domain, and an nft that cannot run (exit
+126 / 127) is logged. The hostfw sets need no such care: they expire by
 themselves and are empty after every boot.
 
 ## 6. Results and their interpretation
