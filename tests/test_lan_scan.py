@@ -11,6 +11,7 @@ import io
 import ipaddress
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -321,8 +322,9 @@ class PortScanTest(unittest.TestCase):
         self.assertEqual(LS.parse_args(["--ports", GW]), ("quick", GW))
         self.assertEqual(LS.parse_args(["--thorough", TV]), ("thorough", TV))
         self.assertEqual(LS.parse_args(["--restore"]), ("restore", None))
+        self.assertEqual(LS.parse_args(["--router-tool"]), ("router", None))
         for bad in (["--thorough"], ["--ports", "x"], ["--ports", GW, TV], ["-x"],
-                    ["--restore", "1"]):
+                    ["--restore", "1"], ["--router-tool", GW]):
             self.assertIsNone(LS.parse_args(bad), bad)
 
     def test_refuse_ports(self):
@@ -456,6 +458,81 @@ class PortScanTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(LS.exec_when_go(["/bin/sh", "-c", "true"]), 2)
             self.assertEqual(LS.exec_when_go([]), 2)
+            # setpriv only with the tool's own prefix (user nobody, no caps)
+            self.assertEqual(LS.exec_when_go([LS.SETPRIV, "--reuid=0", LS.PYTHON, "-c", "x"]), 2)
+            self.assertEqual(LS.exec_when_go(LS.tool_prefix()[:-1] + ["x", GW]), 2)
+            self.assertEqual(LS.exec_when_go(LS.tool_prefix() + ["x", GW, GW]), 2)
+            self.assertEqual(LS.exec_when_go(LS.tool_prefix() + ["x", GW + "; id"]), 2)
+        self.assertTrue(LS.is_tool(LS.tool_argv("print(1)", GW)))
+        self.assertFalse(LS.is_tool(["/bin/sh"] + LS.tool_argv("x", GW)[1:]))
+
+    def test_tool_argv(self):
+        a = LS.tool_argv("print(1)", GW)
+        self.assertEqual(a[:len(LS.tool_prefix())], LS.tool_prefix())
+        self.assertEqual(a[-2:], ["print(1)", GW])
+        for opt in ("--reuid=nobody", "--regid=nobody", "--clear-groups", "--no-new-privs",
+                    "--inh-caps=-all", "--bounding-set=-all"):
+            self.assertIn(opt, a)
+        with self.assertRaises(ValueError):
+            LS.tool_argv("x", "10.9.8.1; rm")
+
+    def test_tool_lines(self):
+        text = "\n".join([
+            json.dumps({"line": "https certificate: not trusted, sha256 0123456789abcdef..."}),
+            json.dumps({"line": f"router {GW_MAC} serial 000000000000001"}),
+            json.dumps({"line": "token Ab3dEf6hIj9kLm2nOp5qRs8t end"}),
+            json.dumps({"line": "names AVeryLongElementNameWithoutDigits ok"}),
+            json.dumps({"line": "x", "extra": "XVALUEX"}),
+            json.dumps({"line": 5}),
+            "not json", json.dumps(["list"]),
+            json.dumps({"line": "esc \x1b[31m red"}),
+        ] + [json.dumps({"line": f"n{i}"}) for i in range(50)])
+        lines = LS.tool_lines(text)
+        joined = "\n".join(lines)
+        self.assertEqual(len(lines), 5 + 31, joined)             # 40 input lines read
+        self.assertIn("sha256 0123456789abcdef...", joined)       # 16 hex: kept
+        self.assertIn("router <mac> serial <n>", joined)
+        self.assertNotIn(GW_MAC, joined)
+        self.assertIn("token <long> end", joined)
+        self.assertIn("AVeryLongElementNameWithoutDigits", joined)
+        self.assertNotIn("XVALUEX", joined)                       # other keys: line dropped
+        self.assertNotIn("\x1b", joined)
+        self.assertEqual(LS.tool_lines(json.dumps({"line": "a" * 400}))[0], "  " + "a" * 160)
+
+    def test_read_tool(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        me = os.getuid()
+        tool = os.path.join(d, "router-tool.py")
+        with open(tool, "w") as f:
+            f.write("print(1)\n")
+        os.chmod(d, 0o755)
+        os.chmod(tool, 0o644)
+        self.assertEqual(LS.read_tool(tool, me, d), "print(1)\n")
+        with self.assertRaisesRegex(ValueError, "not owned by root"):
+            LS.read_tool(tool, me + 1, d)                         # other owner
+        os.chmod(tool, 0o664)
+        with self.assertRaisesRegex(ValueError, "writable"):
+            LS.read_tool(tool, me, d)
+        os.chmod(tool, 0o644)
+        sub = os.path.join(d, "sub")
+        os.mkdir(sub, 0o777)
+        os.chmod(sub, 0o777)
+        t2 = os.path.join(sub, "t.py")
+        shutil.copy(tool, t2)
+        os.chmod(t2, 0o644)
+        with self.assertRaisesRegex(ValueError, "sub: not owned by root, or writable"):
+            LS.read_tool(t2, me, d)                               # its directory: writable
+        link = os.path.join(d, "link.py")
+        os.symlink(tool, link)
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            LS.read_tool(link, me, d)
+        with open(tool, "w") as f:
+            f.write("#" * (LS.TOOL_MAX + 1))
+        with self.assertRaisesRegex(ValueError, "larger"):
+            LS.read_tool(tool, me, d)
+        with self.assertRaises(OSError):
+            LS.read_tool(os.path.join(d, "missing.py"), me, d)
 
 
 class PortsMainTest(unittest.TestCase):
@@ -613,6 +690,62 @@ class PortsMainTest(unittest.TestCase):
         self.assertIn("zone is public", text)
         rc, text = self.run_main(["--ports", "192.0.2.9"], [])
         self.assertEqual(rc, 1)
+        self.assertNotIn("mullvad lan set", self.calls())
+
+    def test_router_tool_opens_and_closes(self):
+        fake = os.path.join(self.d, "fake-tool.py")
+        with open(fake, "w") as f:
+            f.write("import json, sys\n"
+                    "print(json.dumps({'line': 'https certificate: not trusted'}))\n"
+                    "print(json.dumps({'line': 'answer 200, serial 123456789'}))\n"
+                    "print(json.dumps({'line': 'x', 'more': 1}))\n"
+                    "print('arg', sys.argv[1:], file=sys.stderr)\n")
+        setpriv = os.path.join(self.d, "setpriv")
+        with open(setpriv, "w") as f:
+            f.write(f"#!/bin/sh\necho \"setpriv $*\" | cut -c1-120 >> {self.log}\n"
+                    "while [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n")
+        os.chmod(setpriv, 0o755)
+        old = (LS.SETPRIV, LS.ROUTER_TOOL, LS.read_tool)
+        self.addCleanup(lambda: (setattr(LS, "SETPRIV", old[0]), setattr(LS, "ROUTER_TOOL", old[1]),
+                                 setattr(LS, "read_tool", old[2])))
+        LS.SETPRIV, LS.ROUTER_TOOL = setpriv, fake
+        LS.read_tool = lambda p: open(p, encoding="utf-8").read()  # owner checks: test_read_tool
+        rc, text = self.run_main(["--router-tool"], ["1", "1"])
+        self.assertEqual(rc, 0, text)
+        calls = self.calls()
+        i_safety = calls.index("systemd-run --quiet --unit=lan-scan-safety")
+        i_allow = calls.index("mullvad lan set allow")
+        i_cg = calls.index('add element inet hostfw lan_scan_cg { "system.slice/lan-scan-')
+        i_priv = calls.index("\nsetpriv --reuid=nobody --regid=nobody --clear-groups --no-new-privs")
+        i_block = calls.index("mullvad lan set block")
+        self.assertTrue(i_safety < i_allow < i_cg < i_priv < i_block, calls)
+        self.assertIn(f"add element inet hostfw lan_scan4 {{ {GW} timeout 2m }}", calls)
+        self.assertNotIn("nmap -sS", calls)
+        self.assertIn("https certificate: not trusted", text)
+        self.assertIn("answer 200, serial <n>", text)
+        self.assertNotIn("123456789", text)
+        self.assertIn(f"tool: arg ['{GW}']", text)
+        self.assertIn("== the router tool (2 line(s))", text)
+        with open(self.lan) as f:
+            self.assertEqual(f.read().strip(), "block")
+        self.assertFalse(os.path.exists(LS.marker_path()))
+        with open(os.path.join(LS.RUN_DIR, "lan-scan.last")) as f:
+            self.assertEqual(json.loads(f.read())["kind"], "router")
+        [netdir] = [n for n in os.listdir(LS.VAR) if os.path.isdir(os.path.join(LS.VAR, n))]
+        [rep] = [n for n in os.listdir(os.path.join(LS.VAR, netdir)) if n.endswith("-router-tool.txt")]
+        self.assertEqual(os.stat(os.path.join(LS.VAR, netdir, rep)).st_mode & 0o077, 0)
+        # this time only: refused (nothing to keep the report in), nothing changed
+        os.unlink(LS.KNOWN)
+        rc, text = self.run_main(["--router-tool"], ["2"])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("needs a remembered network", text)
+
+    def test_router_tool_missing(self):
+        LS.ROUTER_TOOL = os.path.join(self.d, "no-such-tool.py")
+        self.addCleanup(setattr, LS, "ROUTER_TOOL", "/usr/local/lib/lan-scan/router-tool.py")
+        rc, text = self.run_main(["--router-tool"], ["1"])
+        self.assertEqual(rc, 2, text)
+        self.assertIn("STOP: " + LS.ROUTER_TOOL, text)
         self.assertNotIn("mullvad lan set", self.calls())
 
     def test_block_fails_is_reported(self):

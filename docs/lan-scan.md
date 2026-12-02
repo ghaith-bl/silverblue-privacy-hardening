@@ -36,6 +36,7 @@ tried, no vulnerability is exploited, no NSE script other than version detection
     sudo tools/lan-scan.py --ports            # discovery + quick port scan of every device
     sudo tools/lan-scan.py --ports ADDRESS    # discovery + quick port scan of one device
     sudo tools/lan-scan.py --thorough ADDRESS # discovery + full TCP port scan of one device
+    sudo tools/lan-scan.py --router-tool      # run the local router tool (not in this repo)
     sudo tools/lan-scan.py --restore          # close a window left open (normally automatic)
 
 Run as the admin, from this repository's clone (nmap is layered: docs/ids.md).
@@ -118,6 +119,28 @@ admin 84); the one-shell version with NoNewPrivileges still failed, as an AVC
 2026-12-01). Now nft runs in its own confined domain, and an nft that cannot run (exit
 126 / 127) is logged. The hostfw sets need no such care: they expire by
 themselves and are empty after every boot.
+
+### 5.4 Router tool (`--router-tool`)
+
+On a network where the devices cannot see each other, the router's own list of
+connected devices is the only full list. Reading it is router-specific (its web API,
+its login), so that part is a local tool kept outside this repository; this script only
+gives it the same safe window as a port scan.
+
+- The tool: `/usr/local/lib/lan-scan/router-tool.py`. Read only when root owns it and
+  nobody else can change it (the file, not a link, and every directory of its real path
+  up to `/`), at most 64 KiB; its sha256 (first 8) is printed.
+- The same window as a port scan (consent, refusals, marker, safety timer, boot restore),
+  for the router only, 2 minutes. A remembered network is required.
+- The tool runs in the scope as the user `nobody` (setpriv: no groups, no capabilities,
+  no new privileges). Its source is read by root and passed with `python3 -IB -c`, so
+  `nobody` needs no access to the file.
+- Its output is untrusted (it reads the router's answers): only JSON lines
+  `{"line": "..."}`, at most 40, printable, 160 characters; MACs, words with 7 or more
+  digits and words of 20 or more characters with a digit are masked (serial numbers,
+  IMEIs, session ids, tokens). Printed and kept root only (`<stamp>-router-tool.txt`).
+- What the tool sends to the router and how it logs in is the tool's own business; a
+  password, if any, never passes through this script.
 
 ## 6. Results and their interpretation
 
