@@ -7,7 +7,7 @@ Counters reset every boot -> use `hostfw report` (reads kernel journal).
 - OUT-KS: host traffic to kill switch dummy while tunnel down.
   v6 default route goes to dummy (metric 95). Proton client hits DNS/CDN on 443 before tunnel up.
 - OUT-LAN udp 547 / IN-LAN udp 546: NM DHCPv6. Fixed: IPv6 disabled on wifi connection (2026-10-19).
-- IN-NOISE: LAN device (TV) UDP 25860 broadcast. Pending: move to guest wifi.
+- IN-NOISE: a LAN device's UDP discovery broadcast: noise, not a leak.
 - OUT-LEAK on connect: Proton pre-connect probes, tcp 443/7770/8443, uid 1000, to target server.
   Same as OpenVPN TCP DefaultPorts in clientconfig.json. Exception added 2026-10-19 (out_probe).
 - out_wg +1 per connect (handshake by fwmark). fwmark 0xea13b2c constant across servers, days, clients.
