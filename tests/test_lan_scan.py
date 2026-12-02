@@ -475,7 +475,7 @@ class PortScanTest(unittest.TestCase):
         ] + [json.dumps({"line": f"n{i}"}) for i in range(50)])
         lines = LS.tool_lines(text)
         joined = "\n".join(lines)
-        self.assertEqual(len(lines), 5 + 31, joined)             # 40 input lines read
+        self.assertEqual(len(lines), 40, joined)                 # 40 text lines shown
         self.assertIn("sha256 0123456789abcdef...", joined)       # 16 hex: kept
         self.assertIn("router <mac> serial <n>", joined)
         self.assertNotIn(GW_MAC, joined)
@@ -484,6 +484,69 @@ class PortScanTest(unittest.TestCase):
         self.assertNotIn("XVALUEX", joined)                       # other keys: line dropped
         self.assertNotIn("\x1b", joined)
         self.assertEqual(LS.tool_lines(json.dumps({"line": "a" * 400}))[0], "  " + "a" * 160)
+
+    def test_tool_lines_skip_device_records(self):
+        recs = [json.dumps({"device": {"ip": PHONE, "mac": "02:00:00:00:00:0%d" % i,
+                                       "name": "p", "link": "5GHz", "net": "A"}})
+                for i in range(50)]
+        text = "\n".join(recs + [json.dumps({"line": "after"})])
+        self.assertEqual(LS.tool_lines(text), ["  after"])        # records not counted
+        self.assertEqual(LS.other_lines(text)[0], 0)              # nor "other output"
+
+    def test_tool_devices(self):
+        net = "10.9.8.0/24"
+        good = {"ip": PHONE, "mac": (DOC + "21").upper(), "name": "\u0647\u0627\u062a\u0641",
+                "link": "5GHz", "net": "A"}
+        bad = [dict(good, ip="10.9.9.40"),                 # not this network
+               dict(good, ip="x"), dict(good, mac="02:aa:bb"),
+               dict(good, mac=":".join(["01", "00", "5e", "00", "00", "01"])),   # multicast
+               dict(good, mac="00:00:00:00:00:00"),
+               dict(good, name="a" * 33), dict(good, name="a\u202eb"),
+               dict(good, name="a\x1bb"), dict(good, link="5G"), dict(good, net="AB"),
+               dict(good, extra="x"), dict(good, name=5)]
+        lines = [json.dumps({"device": good})]
+        lines += [json.dumps({"device": b}) for b in bad]
+        lines += [json.dumps({"device": dict(good, ip=TV)}),          # same MAC again
+                  json.dumps({"counts": {"active": 2, "remembered": 126}}),
+                  json.dumps({"counts": {"active": -1, "remembered": 0}}),
+                  json.dumps({"device": "x"}), json.dumps({"line": "a"}), "junk"]
+        devs, counts, dropped = LS.tool_devices("\n".join(lines), net)
+        self.assertEqual(devs, [{"ip": PHONE, "mac": DOC + "21",
+                                 "name": "\u0647\u0627\u062a\u0641", "link": "5GHz", "net": "A"}])
+        self.assertEqual(counts, {"active": 2, "remembered": 126})
+        self.assertEqual(dropped, len(bad) + 2)
+        self.assertEqual(LS.tool_devices(json.dumps({"device": good}), None)[0], [])
+        many = "\n".join(json.dumps({"device": dict(good, mac="02:00:00:00:%02x:%02x" % (i // 256, i % 256))})
+                         for i in range(LS.TOOL_DEVICES + 5))
+        devs, counts, dropped = LS.tool_devices(many, net)
+        self.assertEqual((len(devs), counts, dropped), (LS.TOOL_DEVICES, None, 5))
+
+    def test_share_router(self):
+        if os.geteuid() != 0:
+            return
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d))
+        path = os.path.join(d, "share", "router-devices.json")
+        devs = [{"ip": TV, "mac": TV_MAC, "name": "tv", "link": "2.4GHz", "net": "A"},
+                {"ip": PHONE, "mac": RND_MAC, "name": "p", "link": "5GHz", "net": "B"}]
+        old_umask = os.umask(0o077)
+        try:
+            how = LS.share_router("aaaa1111", "t1", "10.9.8.0/24", GW, devs,
+                                  {"active": 2, "remembered": 9}, 1000, path, group="root")
+            self.assertEqual(how, "640 root:root")
+            with open(path) as f:
+                net = json.load(f)["networks"]["aaaa1111"]
+            self.assertEqual([x["ip"] for x in net["devices"]], [PHONE, TV])   # address order
+            self.assertEqual((net["active"], net["remembered"], net["when"], net["router_tag"]),
+                             (2, 9, 1000, "t1"))
+            # a later run replaces the network's list (a snapshot), counts may be missing
+            LS.share_router("aaaa1111", "t1", "10.9.8.0/24", GW, devs[:1], None, 2000, path,
+                            group="root")
+            with open(path) as f:
+                net = json.load(f)["networks"]["aaaa1111"]
+            self.assertEqual(([x["ip"] for x in net["devices"]], net["remembered"]), ([TV], None))
+        finally:
+            os.umask(old_umask)
 
     def test_other_lines(self):
         text = "\n".join([json.dumps({"line": "ok"}), "",
@@ -614,7 +677,8 @@ class PortsMainTest(unittest.TestCase):
         self.lan = lan
         keys = ("ROUTE", "ARP", "NMAP", "NFT", "MULLVAD", "ETC", "KEY", "KNOWN", "VAR", "ask",
                 "SYSTEMD_RUN", "SYSTEMCTL", "FIREWALL_CMD", "NMAP_SERVICES", "CGROOT", "RUN_DIR",
-                "RESTORE_UNIT_FILE", "PYTHON", "SHARE", "TOOL_OUT_DIR", "TOOL_OUT", "UNIT_DIR")
+                "RESTORE_UNIT_FILE", "PYTHON", "SHARE", "TOOL_OUT_DIR", "TOOL_OUT", "UNIT_DIR",
+                "ROUTER_SHARE")
         old = {k: getattr(LS, k) for k in keys}
         self.addCleanup(lambda: [setattr(LS, k, v) for k, v in old.items()])
         LS.ROUTE, LS.ARP = os.path.join(d, "route"), os.path.join(d, "arp")
@@ -630,6 +694,7 @@ class PortsMainTest(unittest.TestCase):
         LS.TOOL_OUT = os.path.join(LS.TOOL_OUT_DIR, "out.jsonl")
         LS.UNIT_DIR = os.path.join(d, "units") + "/"
         LS.SHARE = os.path.join(d, "share", "summary.json")
+        LS.ROUTER_SHARE = os.path.join(d, "share", "router-devices.json")
         LS.PYTHON = sys.executable
         os.makedirs(LS.CGROOT)
 
@@ -749,9 +814,29 @@ class PortsMainTest(unittest.TestCase):
             json.dumps({"line": "https certificate: pinned"}),
             json.dumps({"line": "answer 200, serial 123456789"}),
             json.dumps({"line": "x", "more": 1}),
+            json.dumps({"device": {"ip": TV, "mac": TV_MAC.upper(), "name": "tv",
+                                   "link": "2.4GHz", "net": "A"}}),
+            json.dumps({"device": {"ip": "192.0.2.1", "mac": DOC + "09", "name": "x",
+                                   "link": "lan", "net": ""}}),
+            json.dumps({"counts": {"active": 1, "remembered": 7}}),
             f"Traceback: {GW_MAC}"]) + "\n")
         rc, text = self.run_main(["--router-tool"], ["1", "1"])
         self.assertEqual(rc, 0, text)
+        self.assertIn("device records: 1 kept for sectop, 7 remembered (not active, not "
+                      "listed); 1 dropped", text)
+        self.assertNotIn(TV_MAC, text.lower())
+        with open(LS.ROUTER_SHARE) as f:
+            [net] = json.load(f)["networks"].values()
+        self.assertEqual(net["devices"], [{"ip": TV, "mac": TV_MAC, "name": "tv",
+                                           "link": "2.4GHz", "net": "A"}])
+        self.assertEqual((net["gw"], net["subnet"], net["router_tag"]),
+                         (GW, "10.9.8.0/24", LS.router_tag(GW_MAC)))
+        try:
+            __import__("grp").getgrnam(LS.SHARE_GROUP)
+            want = 0o640
+        except KeyError:
+            want = 0o600                                   # no sectop here: root only
+        self.assertEqual(os.stat(LS.ROUTER_SHARE).st_mode & 0o777, want)
         calls = self.calls()
         i_safety = calls.index("systemd-run --quiet --unit=lan-scan-safety")
         i_allow = calls.index("mullvad lan set allow")
@@ -795,6 +880,7 @@ class PortsMainTest(unittest.TestCase):
                        fail=True)
         rc, text = self.run_main(["--router-tool"], ["1", "1"])
         self.assertEqual(rc, 2, text)
+        self.assertFalse(os.path.exists(LS.ROUTER_SHARE))            # nothing on a failure
         self.assertIn("stop: login refused (code 108006)", text)
         self.assertIn("systemctl: Job for x failed: <mac>", text)
         self.assertIn("STOP: router tool exit 1", text)

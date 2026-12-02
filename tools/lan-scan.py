@@ -57,6 +57,13 @@ hardened oneshot in its own slice (TOOL_SLICE: the hostfw window is that slice) 
 only reach the router, starts it, and reads its output from a root-only file (TOOL_OUT,
 the unit's StandardOutput=truncate:). That output (JSON lines {"line": text}) is
 untrusted: at most 40 short printable lines, MACs, long numbers and long tokens masked.
+The tool's device records (2026-12-02): {"device": {"ip", "mac", "name", "link", "net"}}
+per device connected now and one {"counts": {"active", "remembered"}}; every field is
+checked (an address in this network, a MAC, a printable name of 32 characters at most,
+a link and a network letter from small sets), bad records dropped, never printed (only
+how many). Kept in /var/lib/lan-scan/router-devices.json (root:sectop 0640, per network,
+the last run only), for sectop's devices box: the only file of this tool with MACs that
+is not root-only (sectop shows the MACs of local devices; nothing is uploaded).
 """
 
 import datetime
@@ -102,6 +109,11 @@ RUN_DIR = "/run/lan-scan"                          # 0755: start / end times, fo
 TOOL_OUT_DIR = RUN_DIR + "/tool"                    # root 0700
 TOOL_OUT = TOOL_OUT_DIR + "/out.jsonl"              # root 0600: the unit's StandardOutput
 SHARE = "/var/lib/lan-scan/summary.json"            # 0640 root:sectop: last results, for sectop
+ROUTER_SHARE = "/var/lib/lan-scan/router-devices.json"  # 0640 root:sectop: the tool's devices
+TOOL_LINES = 40                                     # text lines of the tool shown
+TOOL_DEVICES = 64                                   # device records kept
+LINKS = ("2.4GHz", "5GHz", "6GHz", "wifi", "lan", "-")
+NET_RE = re.compile(r"[A-Z]?")
 SHARE_GROUP = "sectop"
 SHARE_NETS = 20
 SHARE_DEVICES = 64
@@ -541,33 +553,95 @@ def mask_line(text: str) -> str:
     return TOKEN.sub(_mask_token, ANY_MAC.sub("<mac>", text))
 
 
+def _record(raw: str):
+    """One output line -> (kind, value) for {"line": str}, {"device": dict}, {"counts":
+    dict}; None for anything else (pure)."""
+    try:
+        r = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(r, dict) or len(r) != 1:
+        return None
+    kind, v = next(iter(r.items()))
+    if (kind, type(v)) in (("line", str), ("device", dict), ("counts", dict)):
+        return kind, v
+    return None
+
+
 def tool_lines(text: str) -> list:
     """The tool's JSON lines {"line": text} -> report lines (pure). The tool runs as
     nobody and reads the router's answers: its output is not trusted. Anything else than
-    that one key is dropped; at most 40 lines, printable, 160 characters, masked."""
+    that one key is dropped (device records: tool_devices); at most 40 lines, printable,
+    160 characters, masked."""
     out = []
-    for raw in text.splitlines()[:40]:
-        try:
-            r = json.loads(raw)
-        except ValueError:
+    for raw in text.splitlines():
+        r = _record(raw)
+        if r is None or r[0] != "line":
             continue
-        if not isinstance(r, dict) or set(r) != {"line"} or not isinstance(r["line"], str):
-            continue
-        out.append("  " + mask_line(clean(r["line"], 160)))
+        out.append("  " + mask_line(clean(r[1], 160)))
+        if len(out) >= TOOL_LINES:
+            break
     return out
 
 
+def check_device(v: dict, subnet) -> dict:
+    """One device record -> clean record, or None (pure). Exactly the five keys: an IPv4
+    address in the subnet, a MAC (lower case, colons), a printable name (any script, no
+    control or format character) of 32 characters at most, a link from LINKS, a network
+    letter A-Z or ""."""
+    if set(v) != {"ip", "mac", "name", "link", "net"} or not all(
+            isinstance(x, str) for x in v.values()):
+        return None
+    try:
+        ip = ipaddress.IPv4Address(v["ip"])
+    except ValueError:
+        return None
+    if subnet is None or ip not in ipaddress.IPv4Network(str(subnet)):
+        return None
+    mac = v["mac"].lower().replace("-", ":")
+    name = v["name"].strip()
+    if not MAC_RE.fullmatch(mac) or mac == "00:00:00:00:00:00" or int(mac[:2], 16) & 1:
+        return None
+    if len(name) > 32 or not name.isprintable():
+        return None
+    if v["link"] not in LINKS or not NET_RE.fullmatch(v["net"]):
+        return None
+    return {"ip": str(ip), "mac": mac, "name": name, "link": v["link"], "net": v["net"]}
+
+
+def tool_devices(text: str, subnet) -> tuple:
+    """The tool's device records -> (devices, counts or None, dropped) (pure). A MAC seen
+    twice: the first kept. At most TOOL_DEVICES. Never printed: only the numbers."""
+    devs, macs, counts, dropped = [], set(), None, 0
+    for raw in text.splitlines():
+        r = _record(raw)
+        if r is None or r[0] == "line":
+            continue
+        kind, v = r
+        if kind == "counts":
+            ok = (set(v) == {"active", "remembered"} and all(
+                type(x) is int and 0 <= x <= 100000 for x in v.values()))
+            if ok and counts is None:
+                counts = {"active": v["active"], "remembered": v["remembered"]}
+            else:
+                dropped += 1
+            continue
+        d = check_device(v, subnet)
+        if d is None or d["mac"] in macs or len(devs) >= TOOL_DEVICES:
+            dropped += 1
+            continue
+        macs.add(d["mac"])
+        devs.append(d)
+    return devs, counts, dropped
+
+
 def other_lines(text: str, n: int = 5) -> tuple:
-    """The tool's lines that are not {"line": text} (its errors: stderr goes to the same
-    file) -> (count, the first n cleaned and masked)."""
+    """The tool's lines that are not {"line": text} or a record (its errors: stderr goes
+    to the same file) -> (count, the first n cleaned and masked)."""
     bad = []
     for raw in text.splitlines():
-        try:
-            r = json.loads(raw)
-            if isinstance(r, dict) and set(r) == {"line"} and isinstance(r["line"], str):
-                continue
-        except ValueError:
-            pass
+        if _record(raw) is not None:
+            continue
         if raw.strip():
             bad.append(raw)
     return len(bad), ["  tool: " + mask_line(clean(x, 160)) for x in bad[:n]]
@@ -772,6 +846,49 @@ def summary_entry(scanned: dict, macs: dict, makers: dict, key: bytes, gw: str,
     return out
 
 
+def _write_shared(path: str, doc: dict, group: str) -> str:
+    """A file for sectop: root:group 0640 (no such group: root 0600). -> the mode as text."""
+    try:
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        gid = None
+    mode = 0o640 if gid is not None else 0o600
+    write_root(path, json.dumps(doc, indent=1, sort_keys=True) + "\n", mode)
+    if gid is not None:
+        os.chown(path, 0, gid)
+    return f"{mode:o} root:{group if gid is not None else 'root'}"
+
+
+def _old_nets(path: str) -> dict:
+    try:
+        old = json.loads(read_text(path, bad_bits=0o037) or "{}")
+    except (ValueError, OSError):
+        old = {}
+    nets = old.get("networks") if isinstance(old, dict) else None
+    return nets if isinstance(nets, dict) else {}
+
+
+def _keep_newest(nets: dict) -> None:
+    if len(nets) > SHARE_NETS:
+        for k in sorted(nets, key=lambda k: nets[k].get("when", 0))[:len(nets) - SHARE_NETS]:
+            del nets[k]
+
+
+def share_router(nid8: str, tag: str, subnet, gw: str, devices: list, counts, now: int,
+                 path: str = None, group: str = None) -> str:
+    """This network's entry of /var/lib/lan-scan/router-devices.json: the router tool's
+    last device records (replaced whole, a snapshot). -> the file's mode as text."""
+    path = path or ROUTER_SHARE
+    own_dir(os.path.dirname(path))
+    nets = _old_nets(path)
+    nets[nid8] = {"router_tag": tag, "subnet": str(subnet), "gw": gw, "when": now,
+                  "active": counts["active"] if counts else None,
+                  "remembered": counts["remembered"] if counts else None,
+                  "devices": sorted(devices, key=lambda d: ipaddress.IPv4Address(d["ip"]))}
+    _keep_newest(nets)
+    return _write_shared(path, {"v": 1, "networks": nets}, group or SHARE_GROUP)
+
+
 def share_summary(nid8: str, tag: str, subnet, gw: str, devices: list, now: int,
                   path: str = None, group: str = None) -> str:
     """Merge this scan into /var/lib/lan-scan/summary.json (per network, per device: a
@@ -779,12 +896,7 @@ def share_summary(nid8: str, tag: str, subnet, gw: str, devices: list, now: int,
     path = path or SHARE
     group = group or SHARE_GROUP
     own_dir(os.path.dirname(path))
-    try:
-        old = json.loads(read_text(path, bad_bits=0o037) or "{}")
-    except (ValueError, OSError):
-        old = {}
-    nets = old.get("networks") if isinstance(old, dict) else None
-    nets = nets if isinstance(nets, dict) else {}
+    nets = _old_nets(path)
     net = nets.get(nid8) if isinstance(nets.get(nid8), dict) else {}
     devs = {d["ip"]: d for d in net.get("devices", []) if isinstance(d, dict) and "ip" in d}
     for d in devices:
@@ -792,19 +904,8 @@ def share_summary(nid8: str, tag: str, subnet, gw: str, devices: list, now: int,
     nets[nid8] = {"router_tag": tag, "subnet": str(subnet), "gw": gw, "when": now,
                   "devices": [devs[k] for k in sorted(devs, key=ipaddress.IPv4Address)]
                   [:SHARE_DEVICES]}
-    if len(nets) > SHARE_NETS:
-        for k in sorted(nets, key=lambda k: nets[k].get("when", 0))[:len(nets) - SHARE_NETS]:
-            del nets[k]
-    try:
-        gid = grp.getgrnam(group).gr_gid
-    except KeyError:
-        gid = None
-    mode = 0o640 if gid is not None else 0o600
-    write_root(path, json.dumps({"v": 1, "networks": nets}, indent=1, sort_keys=True) + "\n",
-               mode)
-    if gid is not None:
-        os.chown(path, 0, gid)
-    return f"{mode:o} root:{group if gid is not None else 'root'}"
+    _keep_newest(nets)
+    return _write_shared(path, {"v": 1, "networks": nets}, group)
 
 
 def safety_start(minutes: int) -> int:
@@ -1214,7 +1315,8 @@ def main(argv=None) -> int:
         d = os.path.join(VAR, id8)
         os.makedirs(d, mode=0o700, exist_ok=True)
         os.chmod(VAR, 0o700)
-        return with_signals(lambda: _router_tool(d, gw, lan_state))
+        return with_signals(lambda: _router_tool(d, gw, lan_state, subnet,
+                                                 router_tag(gw_mac)))
     if keep_files:
         d = os.path.join(VAR, id8)
         os.makedirs(d, mode=0o700, exist_ok=True)
@@ -1398,7 +1500,7 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
     return 0
 
 
-def _router_tool(d: str, gw: str, lan_state) -> int:
+def _router_tool(d: str, gw: str, lan_state, subnet=None, tag: str = "") -> int:
     """--router-tool: the window for the router only, the local unit started in it, its
     output read from a root-only file, cleaned and masked. What the unit sends and how it
     logs in is its own business (not in this repo): its secrets never pass through here."""
@@ -1490,6 +1592,15 @@ def _router_tool(d: str, gw: str, lan_state) -> int:
         return 2
     write_root(os.path.join(d, f"{stamp}-router-tool.txt"), "\n".join(lines) + "\n")
     say(f"kept (root only): {d}/{stamp}-router-tool.txt")
+    devs, counts, dropped = tool_devices(text, subnet)
+    if not devs and counts is None:
+        say("device records: none from the tool (sectop's devices box not changed)")
+        return 0
+    how = share_router(os.path.basename(d), tag, subnet, gw, devs, counts, t_end)
+    more = f", {counts['remembered']} remembered (not active, not listed)" if counts else ""
+    say(f"device records: {len(devs)} kept for sectop{more}; {dropped} dropped (bad / too "
+        "many); MACs not shown here")
+    say(f"  {ROUTER_SHARE} ({how})")
     return 0
 
 

@@ -152,6 +152,15 @@ gives it the same safe window as a port scan and never sees its login or secrets
   digits and words of 20 or more characters with a digit are masked (serial numbers,
   IMEIs, session ids, tokens). Other lines (the tool's errors) are counted, the first 5
   shown masked. Printed and kept root only (`<stamp>-router-tool.txt`).
+- Device records (for sectop's devices box): the tool may also print one
+  `{"device": {"ip", "mac", "name", "link", "net"}}` per device connected now and one
+  `{"counts": {"active", "remembered"}}`. They do not count in the 40 lines and are
+  never printed (only how many were kept and dropped). Each field is checked: an IPv4
+  address in this network, a unicast MAC, a printable name of at most 32 characters (any
+  script; no control or format characters), `link` one of `2.4GHz 5GHz 6GHz wifi lan -`,
+  `net` one letter `A`-`Z` or empty (the tool's label for a Wi-Fi network, never its
+  name). Bad records and repeated MACs are dropped, at most 64 kept. Written only after
+  a successful run (see section 7).
 
 ## 6. Results and their interpretation
 
@@ -174,6 +183,7 @@ configuration (passwords, access lists, firmware age).
 ## 7. Data handling and privacy
 
 - No MAC address and no Wi-Fi name is printed; product strings are masked for MACs.
+  MACs are kept only in root-only files and in `router-devices.json` (below).
 - Network id = HMAC-SHA256(key, router MAC + subnet); device id = HMAC-SHA256(key, MAC).
   Key: `/etc/harden-workstation/lan-scan.key` (root 0600, random); consent list:
   `/etc/harden-workstation/lan-scan.known` (root 0600, ids and dates only).
@@ -189,6 +199,12 @@ configuration (passwords, access lists, firmware age).
   that MAC from the ARP table itself), plus the router's address and the subnet. Up to
   20 networks (oldest dropped), 64 devices each. Written only for remembered networks
   (answer 1); a scan of one device updates that device and keeps the others.
+- `/var/lib/lan-scan/router-devices.json` (root:sectop 0640; root 0600 without a
+  `sectop` group): the router tool's device records of its last successful run per
+  network (replaced whole each run), with the counts, the network tag, the router's
+  address, the subnet and the time. The only file of this tool outside root-only
+  directories that holds MACs: sectop shows the MACs of the local devices in its devices
+  box; nothing is uploaded. Up to 20 networks, 64 devices each.
 - `/run/lan-scan/lan-scan.active` and `lan-scan.last` (0644, in a 0755 directory) hold
   the start and end times of a port scan only, so that sectop can tell the laptop's own
   scan from an attack (Suricata's scan signatures fire on it). Both directories are made
