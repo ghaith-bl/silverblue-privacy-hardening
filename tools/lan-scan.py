@@ -5,7 +5,7 @@ their ports and services are open (steps 11b2b-1, 11b2b-2).
   sudo tools/lan-scan.py                    find the devices (ARP), compare with the last scan
   sudo tools/lan-scan.py --ports [ADDR]     + quick port / service scan of every device (or one)
   sudo tools/lan-scan.py --thorough ADDR    + full port scan of one device (all tcp ports)
-  sudo tools/lan-scan.py --router-tool      run the local router tool in a short window
+  sudo tools/lan-scan.py --router-tool      start the local router tool's unit in a short window
   sudo tools/lan-scan.py --restore          close a scan window left open (normally automatic)
 
 Design 2026-11-24, docs/lan-scan.md.
@@ -50,11 +50,13 @@ and device, for sectop's ports box (remembered networks only).
 /run/lan-scan/lan-scan.active | .last (0644): start / end time of a port scan only, for
 sectop (its own scan, not an attack). Exit: 0 done, 1 refused / stopped, 2 error.
 
-Router tool (--router-tool, 2026-12-02): a local tool for the router, kept outside this
-repository (ROUTER_TOOL, root-owned, not writable by others), runs in the same window as
-a port scan, for the router only, 2 minutes, as the user nobody (setpriv: no groups, no
-capabilities, no new privileges). Its output (JSON lines {"line": text}) is untrusted:
-at most 40 short printable lines, MACs, long numbers and long tokens masked.
+Router tool (--router-tool, 2026-12-02): a local systemd unit (TOOL_UNIT, kept outside
+this repository) runs in the same window as a port scan, for the router only, 2 minutes.
+This script never sees the tool's login or secrets: it checks that the unit is a
+hardened oneshot in its own slice (TOOL_SLICE: the hostfw window is that slice) that may
+only reach the router, starts it, and reads its output from a root-only file (TOOL_OUT,
+the unit's StandardOutput=truncate:). That output (JSON lines {"line": text}) is
+untrusted: at most 40 short printable lines, MACs, long numbers and long tokens masked.
 """
 
 import datetime
@@ -88,13 +90,17 @@ SYSTEMCTL = "/usr/bin/systemctl"
 FIREWALL_CMD = "/usr/bin/firewall-cmd"
 NMAP_SERVICES = "/usr/share/nmap/nmap-services"
 PYTHON = "/usr/bin/python3"
-SETPRIV = "/usr/bin/setpriv"
-ROUTER_TOOL = "/usr/local/lib/lan-scan/router-tool.py"    # local, not in this repo
+TOOL_UNIT = "lan-scan-router-tool.service"          # local unit, not in this repo
+UNIT_DIR = "/etc/systemd/system/"                   # the only place for its unit file
+TOOL_SLICE = "system-lanscantool.slice"             # the unit's Slice=, nothing else in it
+TOOL_CG = "system.slice/" + TOOL_SLICE              # hostfw window element (level 2)
 TOOL_WINDOW = 2                                     # min
-TOOL_TIMEOUT = 90                                   # s
-TOOL_MAX = 1 << 16                                  # bytes of the tool's source
+TOOL_TIMEOUT = 120                                  # s (the unit's own limit is lower)
+TOOL_MAX = 1 << 16                                  # bytes of the tool's output read
 CGROOT = "/sys/fs/cgroup"
 RUN_DIR = "/run/lan-scan"                          # 0755: start / end times, for sectop
+TOOL_OUT_DIR = RUN_DIR + "/tool"                    # root 0700
+TOOL_OUT = TOOL_OUT_DIR + "/out.jsonl"              # root 0600: the unit's StandardOutput
 SHARE = "/var/lib/lan-scan/summary.json"            # 0640 root:sectop: last results, for sectop
 SHARE_GROUP = "sectop"
 SHARE_NETS = 20
@@ -503,9 +509,8 @@ def scope_argv(unit: str, inner: list) -> list:
 
 def exec_when_go(argv: list) -> int:
     """Inside the scope: wait for "go" (the window is open), then become nmap."""
-    if not argv or not os.path.isabs(argv[0]) or not (
-            os.path.basename(argv[0]) == "nmap" or is_tool(argv)):
-        print("lan-scan: --exec-when-go runs nmap or the router tool only", file=sys.stderr)
+    if not argv or not os.path.isabs(argv[0]) or os.path.basename(argv[0]) != "nmap":
+        print("lan-scan: --exec-when-go runs nmap only", file=sys.stderr)
         return 2
     line = sys.stdin.readline()
     if line.strip() != "go":
@@ -514,53 +519,6 @@ def exec_when_go(argv: list) -> int:
     os.dup2(fd, 0)
     os.execv(argv[0], argv)
     return 2                                        # not reached
-
-
-TOOL_OPTS = ["--reuid=nobody", "--regid=nobody", "--clear-groups", "--no-new-privs",
-             "--inh-caps=-all", "--bounding-set=-all"]
-
-
-def tool_prefix() -> list:
-    """setpriv + python for the router tool: user nobody, no groups, no capabilities."""
-    return [SETPRIV] + TOOL_OPTS + [PYTHON, "-IB", "-c"]
-
-
-def is_tool(argv: list) -> bool:
-    """argv is setpriv with exactly the tool's options running python -IB -c <src> <ip>
-    (checked in the scope's own process: by names, as its paths are its own)."""
-    n = len(TOOL_OPTS)
-    return (len(argv) == n + 6 and os.path.basename(argv[0]) == "setpriv"
-            and argv[1:n + 1] == TOOL_OPTS and os.path.isabs(argv[n + 1])
-            and os.path.basename(argv[n + 1]).startswith("python3")
-            and argv[n + 2:n + 4] == ["-IB", "-c"]
-            and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", argv[-1]) is not None)
-
-
-def tool_argv(src: str, addr: str) -> list:
-    return tool_prefix() + [src, str(ipaddress.IPv4Address(addr))]
-
-
-def read_tool(path: str, root_uid: int = 0, top: str = "/") -> str:
-    """The local router tool's source, only when root owns it and nobody else can change
-    it: the file (not a link), and every directory of its real path up to / (top: tests).
-    Raises ValueError (why) or OSError."""
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError("not a regular file (a link?)")
-    if st.st_uid != root_uid or st.st_mode & 0o022:
-        raise ValueError("not owned by root, or writable by group / others")
-    if st.st_size > TOOL_MAX:
-        raise ValueError(f"larger than {TOOL_MAX} bytes")
-    d = os.path.dirname(os.path.realpath(path))
-    while True:
-        ds = os.stat(d)
-        if ds.st_uid != root_uid or ds.st_mode & 0o022:
-            raise ValueError(f"{d}: not owned by root, or writable by group / others")
-        if d in ("/", top):
-            break
-        d = os.path.dirname(d)
-    with open(path, encoding="utf-8") as f:
-        return f.read(TOOL_MAX)
 
 
 TOKEN = re.compile(r"[A-Za-z0-9+/=_-]+")
@@ -597,6 +555,118 @@ def tool_lines(text: str) -> list:
             continue
         out.append("  " + mask_line(clean(r["line"], 160)))
     return out
+
+
+def other_lines(text: str, n: int = 5) -> tuple:
+    """The tool's lines that are not {"line": text} (its errors: stderr goes to the same
+    file) -> (count, the first n cleaned and masked)."""
+    bad = []
+    for raw in text.splitlines():
+        try:
+            r = json.loads(raw)
+            if isinstance(r, dict) and set(r) == {"line"} and isinstance(r["line"], str):
+                continue
+        except ValueError:
+            pass
+        if raw.strip():
+            bad.append(raw)
+    return len(bad), ["  tool: " + mask_line(clean(x, 160)) for x in bad[:n]]
+
+
+UNIT_PROPS = ("LoadState", "FragmentPath", "DropInPaths", "Slice", "Type", "User",
+              "DynamicUser", "NoNewPrivileges", "CapabilityBoundingSet", "AmbientCapabilities",
+              "ProtectSystem", "IPAddressDeny", "IPAddressAllow")
+
+
+def parse_show(text: str) -> dict:
+    """systemctl show -p A -p B ... -> {A: value}."""
+    out = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k] = v.strip()
+    return out
+
+
+def _nets(value: str):
+    """'192.0.2.1/32 ::/0' -> {networks} or None when a word is no network."""
+    try:
+        return {ipaddress.ip_network(w, strict=False) for w in value.split()}
+    except ValueError:
+        return None
+
+
+def unit_problem(p: dict, gw: str) -> str:
+    """Why the local unit must not run, '' = fine. The tool's login and secrets are the
+    unit's business; these are the limits this script relies on: a oneshot in its own
+    slice (the hostfw window), not root, no capabilities, no new privileges, a read-only
+    system, and IP traffic to the router only (systemd's own filter, on top of hostfw)."""
+    if p.get("LoadState") != "loaded":
+        return f"{TOOL_UNIT} is not installed (LoadState {clean(p.get('LoadState', '?'), 20)})"
+    frag = p.get("FragmentPath", "")
+    if not frag.startswith(UNIT_DIR) or "/../" in frag:
+        return f"{TOOL_UNIT}: unit file not in {UNIT_DIR} ({clean(frag, 80)})"
+    for d in p.get("DropInPaths", "").split():
+        if not d.startswith("/usr/lib/systemd/"):
+            return f"{TOOL_UNIT}: drop-in {clean(d, 80)} (only the system's own are allowed)"
+    if p.get("Slice") != TOOL_SLICE:
+        return f"{TOOL_UNIT}: Slice is {clean(p.get('Slice', '?'), 40)}, not {TOOL_SLICE}"
+    if p.get("Type") != "oneshot":
+        return f"{TOOL_UNIT}: Type is {clean(p.get('Type', '?'), 20)}, not oneshot"
+    user = p.get("User", "")
+    if user in ("root", "0") or (not user and p.get("DynamicUser") != "yes"):
+        return f"{TOOL_UNIT}: runs as root (User= missing or root)"
+    if p.get("NoNewPrivileges") != "yes":
+        return f"{TOOL_UNIT}: NoNewPrivileges is not yes"
+    for k in ("CapabilityBoundingSet", "AmbientCapabilities"):
+        if p.get(k, "?"):
+            return f"{TOOL_UNIT}: {k} is not empty (no capabilities allowed)"
+    if p.get("ProtectSystem") != "strict":
+        return f"{TOOL_UNIT}: ProtectSystem is not strict"
+    deny = _nets(p.get("IPAddressDeny", ""))
+    if not deny or ipaddress.ip_network("0.0.0.0/0") not in deny:
+        return f"{TOOL_UNIT}: IPAddressDeny is not any"
+    allow = _nets(p.get("IPAddressAllow", ""))
+    if allow != {ipaddress.ip_network(f"{gw}/32")}:
+        return f"{TOOL_UNIT}: IPAddressAllow must be the router {gw} only"
+    return ""
+
+
+def unit_file_problem(path: str, root_uid: int = 0) -> str:
+    """The unit file: a regular file (not a link), root's, not writable by others."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"{path}: {e.strerror}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{path}: not a regular file (a link?)"
+    if st.st_uid != root_uid or st.st_mode & 0o022:
+        return f"{path}: not owned by root, or writable by group / others"
+    return ""
+
+
+def unit_props() -> dict:
+    argv = [SYSTEMCTL, "show", TOOL_UNIT]
+    for k in UNIT_PROPS:
+        argv += ["-p", k]
+    rc, out = _cmd(argv)
+    return parse_show(out) if rc == 0 else {}
+
+
+def private_dir(d: str) -> None:
+    """A root-only directory of this tool (0700)."""
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+        raise OSError(f"{d}: not a root-owned directory")
+    os.chmod(d, 0o700)
+
+
+def drop_output(path: str = None) -> None:
+    try:
+        os.unlink(path or TOOL_OUT)
+    except FileNotFoundError:
+        pass
 
 
 def window_rules(cg_path: str, hosts: list, minutes: int) -> str:
@@ -749,14 +819,18 @@ def safety_start(minutes: int) -> int:
 
 
 def close_window(scope=None) -> list:
-    """Back to normal: the scan's scope stopped, both scan sets empty, Mullvad's local
-    network sharing back to block when the marker says this tool changed it, the safety
-    timer stopped. -> problems (empty = all fine)."""
+    """Back to normal: the scan's scope (or the tool's slice) stopped, both scan sets
+    empty, Mullvad's local network sharing back to block when the marker says this tool
+    changed it, the safety timer stopped. -> problems (empty = all fine). No scope given
+    (--restore, a window left open): every scan scope and the tool's slice stopped, a
+    tool output left behind removed."""
     bad = []
     if scope:
         _cmd([SYSTEMCTL, "stop", scope])
     else:
         _cmd([SYSTEMCTL, "stop", SCOPE_PREFIX + "*.scope"])
+        _cmd([SYSTEMCTL, "stop", TOOL_SLICE])
+        drop_output()
     for n in ("lan_scan4", "lan_scan_cg"):
         rc, _ = _cmd([NFT, "flush", "set", "inet", "hostfw", n])
         if rc != 0 and hostfw_loaded():
@@ -781,17 +855,16 @@ def hostfw_loaded() -> bool:
 
 
 def run_scoped(argv: list, unit: str, hosts: list, window: int, timeout: int,
-               every: int = 15, out=None, show=None) -> int:
+               every: int = 15) -> int:
     """nmap (argv) in scope <unit>: start, wait for the cgroup, open the hostfw window for
     it, say go, wait (a line every `every` s, killed after `timeout` s). nmap's screen
     output is thrown away (MACs); its stderr: 5 lines, MACs masked."""
     cg_rel = f"system.slice/{unit}.scope"
-    say(show if show is not None else
-        "  " + " ".join(argv[:4]) + " <ports> " + " ".join(argv[5:-len(hosts) - 2])
+    say("  " + " ".join(argv[:4]) + " <ports> " + " ".join(argv[5:-len(hosts) - 2])
         + " -oX <root-only file> " + " ".join(hosts))
     err_f = tempfile.TemporaryFile()
     p = subprocess.Popen(scope_argv(unit, argv), stdin=subprocess.PIPE,
-                         stdout=out if out is not None else subprocess.DEVNULL, stderr=err_f,
+                         stdout=subprocess.DEVNULL, stderr=err_f,
                          env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
     t0 = time.monotonic()
     while not os.path.isdir(os.path.join(CGROOT, cg_rel)):
@@ -817,18 +890,58 @@ def run_scoped(argv: list, unit: str, hosts: list, window: int, timeout: int,
     while p.poll() is None:
         time.sleep(0.5)
         el = time.monotonic() - t0
-        what = "nmap" if show is None else "the router tool"
         if el >= nxt:
-            say(f"  ... {what} running {int(el // 60)} min {int(el % 60)} s")
+            say(f"  ... nmap running {int(el // 60)} min {int(el % 60)} s")
             nxt += every
         if el > timeout:
             p.kill()
-            say(f"  {what} killed after {timeout} s")
+            say(f"  nmap killed after {timeout} s")
     err_f.seek(0)
     err = err_f.read(1 << 16).decode("utf-8", "replace")
     err_f.close()
     for line in err.splitlines()[:5]:
-        say(f"  {'nmap' if show is None else 'tool'}: " + mask_line(clean(line, 160)))
+        say("  nmap: " + mask_line(clean(line, 160)))
+    return p.returncode
+
+
+def run_unit(gw: str, window: int, timeout: int, every: int = 15) -> int:
+    """The local unit in its slice: the slice started first and its cgroup made the
+    hostfw window (so the window holds before the unit's first packet), then the unit
+    started and waited for (a line every `every` s; systemctl killed after `timeout` s,
+    the slice is stopped by close_window). systemctl's stderr: 5 lines, masked."""
+    rc, _ = _cmd([SYSTEMCTL, "start", TOOL_SLICE])
+    t0 = time.monotonic()
+    while not os.path.isdir(os.path.join(CGROOT, TOOL_CG)):
+        if rc != 0 or time.monotonic() - t0 > 15:
+            say(f"  slice {TOOL_SLICE} did not start")
+            return 2
+        time.sleep(0.1)
+    if nft_stdin(window_rules(TOOL_CG, [gw], window)) != 0:
+        say("  hostfw window: nft add element failed")
+        return 2
+    say(f"  hostfw window open: {TOOL_CG} -> {gw}, closes by itself after {window} min")
+    _cmd([SYSTEMCTL, "reset-failed", TOOL_UNIT])
+    say(f"  systemctl start {TOOL_UNIT}")
+    err_f = tempfile.TemporaryFile()
+    p = subprocess.Popen([SYSTEMCTL, "start", TOOL_UNIT], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=err_f,
+                         env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
+    nxt = every
+    while p.poll() is None:
+        time.sleep(0.5)
+        el = time.monotonic() - t0
+        if el >= nxt:
+            say(f"  ... the router tool running {int(el)} s")
+            nxt += every
+        if el > timeout:
+            p.kill()
+            p.wait()
+            say(f"  systemctl killed after {timeout} s (the slice is stopped next)")
+    err_f.seek(0)
+    err = err_f.read(1 << 16).decode("utf-8", "replace")
+    err_f.close()
+    for line in err.splitlines()[:5]:
+        say("  systemctl: " + mask_line(clean(line, 160)))
     return p.returncode
 
 
@@ -990,7 +1103,7 @@ USAGE = ("usage: sudo tools/lan-scan.py [--ports [ADDRESS] | --thorough ADDRESS 
          "  (none)              the devices on this network (ARP discovery)\n"
          "  --ports [ADDRESS]   + quick port / service scan of every device, or one\n"
          "  --thorough ADDRESS  + full port scan of one device (all tcp ports, up to 45 min)\n"
-         "  --router-tool       run the local router tool (not in this repo), 2 min window\n"
+         "  --router-tool       start the local router tool's unit (not in this repo), 2 min\n"
          "  --restore           close a scan window left open (Mullvad, hostfw sets)")
 
 
@@ -1036,8 +1149,7 @@ def main(argv=None) -> int:
         say("restore: done" if not bad else "restore: NOT complete")
         return 0 if not bad else 2
     tools = (NMAP, NFT, MULLVAD) + ((SYSTEMD_RUN, SYSTEMCTL, FIREWALL_CMD, NMAP_SERVICES)
-                                    if mode != "discover" else ()) + (
-        (SETPRIV,) if mode == "router" else ())
+                                    if mode != "discover" else ())
     for tool in tools:
         if not os.path.exists(tool):
             say(f"lan-scan: {tool} missing")
@@ -1287,36 +1399,37 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
 
 
 def _router_tool(d: str, gw: str, lan_state) -> int:
-    """--router-tool: the window for the router only, the local tool as nobody, its lines
-    cleaned and masked. What the tool sends is the tool's own business (not in this repo)."""
-    try:
-        src = read_tool(ROUTER_TOOL)
-    except (OSError, ValueError) as e:
-        say(f"STOP: {ROUTER_TOOL}: {e}")
+    """--router-tool: the window for the router only, the local unit started in it, its
+    output read from a root-only file, cleaned and masked. What the unit sends and how it
+    logs in is its own business (not in this repo): its secrets never pass through here."""
+    props = unit_props()
+    why = unit_problem(props, gw) or unit_file_problem(props.get("FragmentPath", ""))
+    if why:
+        say(f"STOP: {why}")
         return 2
     stamp = time.strftime("%Y%m%d-%H%M%S")
     window = TOOL_WINDOW
-    say(f"== router tool for {gw}: {ROUTER_TOOL} (local, sha256 first 8 "
-        f"{hashlib.sha256(src.encode()).hexdigest()[:8]})")
+    say(f"== router tool for {gw}: {TOOL_UNIT} (local), in {TOOL_SLICE}")
+    say("  checked: oneshot, own slice, not root, no capabilities, no new privileges,")
+    say(f"    read-only system, IP to {gw} only")
     say("for the tool only, and back after it (also on Ctrl-C, an error, a reboot):")
     if lan_state == "block":
         say("  Mullvad: local network sharing block -> allow. Internet traffic stays in the")
         say(f"    tunnel. Safety timer: back to block after {window + 2} min at the latest")
     else:
         say("  Mullvad: local network sharing is already allow (your setting): not changed")
-    say(f"  hostfw: only this tool, only to {gw}; closes by itself after {window} min")
-    say("  the tool runs as the user nobody: no groups, no capabilities")
+    say(f"  hostfw: only this slice, only to {gw}; closes by itself after {window} min")
     say("  1  go")
     say("  0  stop, nothing sent")
     if ask(choices=("1", "0")) != "1":
         say("stopped: nothing sent, nothing changed")
         return 1
-    unit = f"{SCOPE_PREFIX}{stamp}"
     t_start = int(time.time())
-    out_f = tempfile.TemporaryFile()
     bad = []
     rc = 2
     try:
+        private_dir(TOOL_OUT_DIR)
+        drop_output()
         if lan_state == "block":
             write_root(marker_path(), f"block {t_start}\n")
             if safety_start(window + 2) != 0:
@@ -1332,13 +1445,15 @@ def _router_tool(d: str, gw: str, lan_state) -> int:
                      json.dumps({"start": t_start, "until": t_start + 60 * (window + 2),
                                  "kind": "router"}) + "\n")
         say(f"== tool ({time.strftime('%H:%M:%S')})")
-        rc = run_scoped(tool_argv(src, gw), unit, [gw], window, TOOL_TIMEOUT, out=out_f,
-                        show=f"  setpriv (nobody) python3 <router tool> {gw}")
+        rc = run_unit(gw, window, TOOL_TIMEOUT)
     except KeyboardInterrupt:
         say("stopped (Ctrl-C)")
         rc = 130
+    except OSError as e:
+        say(f"STOP: {e}")
+        rc = 2
     finally:
-        bad = close_window(f"{unit}.scope")
+        bad = close_window(TOOL_SLICE)
         t_end = int(time.time())
         try:
             os.unlink(os.path.join(RUN_DIR, "lan-scan.active"))
@@ -1346,17 +1461,30 @@ def _router_tool(d: str, gw: str, lan_state) -> int:
             pass
         write_public(os.path.join(RUN_DIR, "lan-scan.last"),
                      json.dumps({"start": t_start, "end": t_end, "kind": "router"}) + "\n")
-        say(f"window closed: hostfw scan sets empty, scope stopped ({t_end - t_start} s)")
+        say(f"window closed: hostfw scan sets empty, slice stopped ({t_end - t_start} s)")
         for b in bad:
             say(f"FAIL: {b}")
-    out_f.seek(0)
-    lines = tool_lines(out_f.read(1 << 16).decode("utf-8", "replace"))
-    out_f.close()
+    read_err = ""
+    try:
+        text = read_text(TOOL_OUT, limit=TOOL_MAX) or ""
+    except (OSError, ValueError) as e:
+        read_err, text = clean(e, 160), ""
+    finally:
+        drop_output()
+    lines = tool_lines(text)
+    n_other, other = other_lines(text)
     if bad:
         return 2
     say(f"== the router tool ({len(lines)} line(s))")
     for line in lines or ["  none"]:
         say(line)
+    if n_other:
+        say(f"other output: {n_other} line(s), the first {len(other)} masked:")
+        for line in other:
+            say(line)
+    if read_err:
+        say(f"STOP: the tool's output not read (the unit needs UMask=0077): {read_err}")
+        return 2
     if rc != 0:
         say(f"STOP: router tool exit {rc}")
         return 2

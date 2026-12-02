@@ -36,7 +36,7 @@ tried, no vulnerability is exploited, no NSE script other than version detection
     sudo tools/lan-scan.py --ports            # discovery + quick port scan of every device
     sudo tools/lan-scan.py --ports ADDRESS    # discovery + quick port scan of one device
     sudo tools/lan-scan.py --thorough ADDRESS # discovery + full TCP port scan of one device
-    sudo tools/lan-scan.py --router-tool      # run the local router tool (not in this repo)
+    sudo tools/lan-scan.py --router-tool      # start the local router tool's unit (not in this repo)
     sudo tools/lan-scan.py --restore          # close a window left open (normally automatic)
 
 Run as the admin, from this repository's clone (nmap is layered: docs/ids.md).
@@ -125,22 +125,33 @@ themselves and are empty after every boot.
 On a network where the devices cannot see each other, the router's own list of
 connected devices is the only full list. Reading it is router-specific (its web API,
 its login), so that part is a local tool kept outside this repository; this script only
-gives it the same safe window as a port scan.
+gives it the same safe window as a port scan and never sees its login or secrets.
 
-- The tool: `/usr/local/lib/lan-scan/router-tool.py`. Read only when root owns it and
-  nobody else can change it (the file, not a link, and every directory of its real path
-  up to `/`), at most 64 KiB; its sha256 (first 8) is printed.
+- The tool is a local systemd unit, `lan-scan-router-tool.service` (a oneshot, unit
+  file in `/etc/systemd/system`). Secrets, if any, belong in the unit as systemd
+  credentials (`LoadCredentialEncrypted=`), never in this script.
+- Before anything changes, the unit's properties (`systemctl show`) must say: loaded
+  from `/etc/systemd/system` (root's file, not writable by others, not a link), no
+  drop-in other than the system's own (`/usr/lib/systemd`), `Slice=system-lanscantool.slice`,
+  `Type=oneshot`, not root (`User=` or `DynamicUser=yes`), `NoNewPrivileges=yes`, no
+  capabilities (`CapabilityBoundingSet=` and `AmbientCapabilities=` empty),
+  `ProtectSystem=strict`, `IPAddressDeny=any` and `IPAddressAllow=` the router's
+  address only. Otherwise: STOP, nothing changed.
 - The same window as a port scan (consent, refusals, marker, safety timer, boot restore),
   for the router only, 2 minutes. A remembered network is required.
-- The tool runs in the scope as the user `nobody` (setpriv: no groups, no capabilities,
-  no new privileges). Its source is read by root and passed with `python3 -IB -c`, so
-  `nobody` needs no access to the file.
-- Its output is untrusted (it reads the router's answers): only JSON lines
+- The window holds before the unit's first packet: the slice is started first, its
+  cgroup (`system.slice/system-lanscantool.slice`) goes into `lan_scan_cg`, then the unit
+  is started (`systemctl start`, up to 2 minutes). At the end the slice is stopped (and
+  the unit with it); `lan-scan-restore.service` stops it too.
+- Output: the unit writes it to `/run/lan-scan/tool/out.jsonl`
+  (`StandardOutput=truncate:`, opened by systemd as root; `UMask=0077` makes it 0600,
+  in a root 0700 directory). This script reads it only when it is root's and not
+  readable by others (otherwise STOP), then removes it.
+- The output is untrusted (it comes from the router's answers): only JSON lines
   `{"line": "..."}`, at most 40, printable, 160 characters; MACs, words with 7 or more
   digits and words of 20 or more characters with a digit are masked (serial numbers,
-  IMEIs, session ids, tokens). Printed and kept root only (`<stamp>-router-tool.txt`).
-- What the tool sends to the router and how it logs in is the tool's own business; a
-  password, if any, never passes through this script.
+  IMEIs, session ids, tokens). Other lines (the tool's errors) are counted, the first 5
+  shown masked. Printed and kept root only (`<stamp>-router-tool.txt`).
 
 ## 6. Results and their interpretation
 
@@ -183,6 +194,9 @@ configuration (passwords, access lists, firmware age).
   scan from an attack (Suricata's scan signatures fire on it). Both directories are made
   0755 explicitly: the tool runs under umask 077 (admin 84 found the first version's
   `/run/hardening` at 0700, unreadable for sectop).
+- `/run/lan-scan/tool/out.jsonl` (root 0600, directory root 0700): the router tool's
+  output for the length of one run, removed after it is read (and by
+  `lan-scan-restore.service`).
 
 ## 8. Limitations
 

@@ -1,6 +1,8 @@
-# lan-scan-restore: closes the LAN port scan window (tools/lan-scan.py --ports).
-# Started at boot, and by the transient timer lan-scan-safety while a scan runs.
-# - stops a scan scope left running (lan-scan-*.scope)
+# lan-scan-restore: closes the LAN port scan window (tools/lan-scan.py --ports,
+# --router-tool). Started at boot, and by the transient timer lan-scan-safety while a
+# scan runs.
+# - stops a scan scope left running (lan-scan-*.scope) and the router tool's slice
+#   (system-lanscantool.slice: stops its unit too), removes the tool's output file
 # - empties hostfw's scan sets (lan_scan4, lan_scan_cg)
 # - Mullvad's local network sharing back to block, only when the marker file says
 #   lan-scan.py changed it (written before the change, removed after the change back)
@@ -22,10 +24,12 @@ Type=oneshot
 # hostfw-noscope.service, not for a shell.) Without NoNewPrivileges nft runs in its own
 # confined domain iptables_t. Root oneshot, no setuid program used.
 # nft that cannot run (exit 126 / 127) is logged; no table (exit 1) is not an error.
-# Scope stop: errors ignored (no scope). The Mullvad step decides the exit code.
+# Scope / slice stop: errors ignored (none running). The Mullvad step decides the exit code.
 # The daemon may still be starting at boot: up to 60 s of tries.
 ExecStart=/bin/sh -c '\
   /usr/bin/systemctl stop "lan-scan-*.scope" >/dev/null 2>&1; \
+  /usr/bin/systemctl stop system-lanscantool.slice >/dev/null 2>&1; \
+  rm -f /run/lan-scan/tool/out.jsonl; \
   /usr/sbin/nft list table inet hostfw >/dev/null 2>&1; rc=$$?; \
   if [ "$$rc" -eq 0 ]; then \
     for s in lan_scan4 lan_scan_cg; do \
