@@ -38,7 +38,8 @@ the router; port scans also when: the uplink's firewalld zone is not drop / bloc
 hostfw ruleset has no scan sets (old ruleset loaded), lan-scan-restore.service is not
 installed (sudo firewall/hostfw.sh install).
 
-Privacy: no MAC address and no Wi-Fi name is printed or kept outside root-only files.
+Privacy: no MAC address and no Wi-Fi name is printed. MACs are kept only in root-only
+files and in the router tool's device records for sectop (router-devices.json, below).
 Network id = HMAC-SHA256(key, router MAC + subnet); device id = HMAC-SHA256(key, MAC).
 Key /etc/harden-workstation/lan-scan.key (root 0600, random, made at the first run),
 consent list /etc/harden-workstation/lan-scan.known (root 0600, ids only).

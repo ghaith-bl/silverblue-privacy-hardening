@@ -2162,7 +2162,7 @@ sec_autoupdate() {
         rm -f "$dropin/50-once-a-day.conf"; changed "removed $dropin/50-once-a-day.conf"
       fi
       write_file "$dropin/50-schedule.conf" 0644 <<EOF
-# silverblue-cis-hardening: firmware metadata on a calendar (Fedora's timer: every hour)
+# silverblue-privacy-hardening: firmware metadata on a calendar (Fedora's timer: every hour)
 [Timer]
 OnCalendar=
 OnCalendar=$FIRMWARE_METADATA_CALENDAR

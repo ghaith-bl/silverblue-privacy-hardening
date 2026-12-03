@@ -175,9 +175,10 @@ def mask(s):
 
 # reviewed findings of this repo (format: header of this script)
 allow_path = os.environ["ALLOW"]
-labels = {k for k, _ in machine} | {k for k, _ in generic} | {
+MACHINE_LABELS = {
     "username", "hostname", "real-name", "git-email", "home-path", "machine-id", "local-ip",
     "local-ip6", "mac", "iface", "disk-uuid", "nm-uuid", "wifi-name", "hw-serial"}
+labels = {k for k, _ in machine} | {k for k, _ in generic} | MACHINE_LABELS
 rules = []                                          # [label, glob, regex, line no, hits]
 if os.path.isfile(allow_path):
     for n, row in enumerate(open(allow_path, encoding="utf-8", errors="replace"), 1):
@@ -265,9 +266,14 @@ if "HIST" in blocks:
 print()
 if rules:
     print(f"{passed} hit(s) passed by {allow_path} ({len(rules)} rules)")
+    # generic mode (CI, tools/lint.sh) reads no machine values: rules for them cannot
+    # match there, so they are not "unused" (a full run on the machine checks them)
+    skipped = [r for r in rules if not machine and r[0] in MACHINE_LABELS]
     for r in rules:
-        if not r[4]:
+        if not r[4] and r not in skipped:
             print(f"  unused rule {allow_path}:{r[3]}: {r[0]} {r[1]} {r[2].pattern}  (delete it?)")
+    if skipped:
+        print(f"  {len(skipped)} rule(s) for the machine values not checked (generic mode)")
     print()
 if not found:
     print("\033[32mclean\033[0m - nothing matched" + (" outside the allow list" if passed else ""))
