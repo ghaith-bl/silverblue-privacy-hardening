@@ -137,6 +137,8 @@ DCONF_DB="/etc/dconf/db"    # gnome section: system dconf databases (location / 
                     # keyfiles); tests point it elsewhere
 MIC_OLD_RULE="/etc/udev/rules.d/71-no-capture.rules"  # mic section removes it (2026-11-23,
                     # broke the speakers); tests point it elsewhere
+YAMA_SCOPE="/proc/sys/kernel/yama/ptrace_scope"  # sysctl section: ptrace scope now (3 =
+                    # one-way); tests point it elsewhere
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -389,7 +391,24 @@ net.ipv6.conf.default.accept_source_route = 0
 net.ipv6.conf.all.forwarding = 0
 net.ipv6.conf.default.forwarding = 0
 EOF
-  if sysctl --system >/dev/null; then log "sysctl applied"; else warn "some sysctl keys failed - run: sudo sysctl --system"; fi
+  if sysctl_apply; then log "sysctl applied"; else warn "some sysctl keys failed - run: sudo sysctl --system"; fi
+}
+
+# sysctl_apply: sysctl --system. Scope 3 is one-way: the kernel refuses any later write of
+# kernel.yama.ptrace_scope, the same value too (EINVAL), so every run after the first got
+# "Invalid argument" for it (90-hardening.conf and Fedora's 10-default-yama-scope.conf).
+# That line alone, with the scope already PTRACE_SCOPE, is not a failure; anything else is
+sysctl_apply() {
+  local err rest
+  err=$(sysctl --system 2>&1 >/dev/null) && return 0
+  rest=$(printf '%s\n' "$err" |
+         grep -vxF 'sysctl: setting key "kernel.yama.ptrace_scope": Invalid argument' || true)
+  if [[ -z $rest && $(cat "$YAMA_SCOPE" 2>/dev/null) == 3 && $PTRACE_SCOPE == 3 ]]; then
+    log "kernel.yama.ptrace_scope already 3 (one-way until reboot): its write refused, as expected"
+    return 0
+  fi
+  printf '%s\n' "$err" >&2
+  return 1
 }
 
 sec_modules() {

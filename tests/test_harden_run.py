@@ -460,5 +460,57 @@ class GnomePrivacy(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.d, 'db/local.d/locks/91-privacy')))
 
 
+class SysctlApply(unittest.TestCase):
+    """sysctl_apply: the refused write of a ptrace scope already 3 is not a failure."""
+    YAMA = 'sysctl: setting key "kernel.yama.ptrace_scope": Invalid argument'
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.d = self.dir.name
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_apply(self, now, want, errors, rc=1):
+        scope = os.path.join(self.d, 'ptrace_scope')
+        write(scope, f'{now}\n')
+        lines = ''.join(f"echo '{e}' >&2; " for e in errors)
+        code = (f'source "$1"; YAMA_SCOPE="{scope}"; PTRACE_SCOPE={want}\n'
+                f'sysctl() {{ echo "* Applying /etc/sysctl.d/90-hardening.conf ..."; '
+                f'{lines}return {rc if errors else 0}; }}\n'
+                'if sysctl_apply; then echo RC=0; else echo RC=1; fi')
+        r = subprocess.run(['bash', '-c', code, 'test', SCRIPT], capture_output=True,
+                           text=True, timeout=60,
+                           env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': self.d})
+        return ANSI.sub('', r.stdout + r.stderr)
+
+    def test_all_applied(self):
+        out = self.run_apply(3, 3, [])
+        self.assertIn('RC=0', out)
+        self.assertNotIn('Applying', out)                  # sysctl's own lines stay quiet
+
+    def test_scope_3_refused_again_is_expected(self):
+        out = self.run_apply(3, 3, [self.YAMA, self.YAMA])  # ours + Fedora's 10-default
+        self.assertIn('RC=0', out)
+        self.assertIn('already 3 (one-way until reboot)', out)
+        self.assertNotIn('Invalid argument', out)
+
+    def test_other_key_failing_is_a_failure(self):
+        other = 'sysctl: cannot stat /proc/sys/vm/mmap_rnd_bits: No such file or directory'
+        out = self.run_apply(3, 3, [self.YAMA, other])
+        self.assertIn('RC=1', out)
+        self.assertIn(other, out)
+        self.assertIn(self.YAMA, out)
+
+    def test_lower_scope_wanted_while_3_is_a_failure(self):
+        out = self.run_apply(3, 2, [self.YAMA])             # 2 needs a reboot first
+        self.assertIn('RC=1', out)
+        self.assertIn(self.YAMA, out)
+
+    def test_refused_while_scope_not_3_is_a_failure(self):
+        out = self.run_apply(1, 3, [self.YAMA])
+        self.assertIn('RC=1', out)
+
+
 if __name__ == '__main__':
     unittest.main()

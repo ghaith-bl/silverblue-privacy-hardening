@@ -200,6 +200,10 @@
 - `ptrace_scope = 3` (since 2026-11-16): no `PTRACE_ATTACH` / `PTRACE_TRACEME` for anyone, root
   included; `/proc/<pid>/mem` and `process_vm_readv` need attach rights too, so they fail
   as well. Reading `/proc/<pid>/status`, `cgroup`, `fd` links (sectop, `ss -p`) works as before.
+  Once 3, the kernel refuses every write of the key, the same value too (`EINVAL`): `sysctl
+  --system` fails on it after the first run (and on Fedora's `10-default-yama-scope.conf`).
+  The sysctl section treats that line alone as expected when the scope is already 3 (release
+  test 2026-12-03: the warning came at every second run).
 - `vm.mmap_rnd_bits` / `vm.mmap_rnd_compat_bits` are root-only files (0600), like
   `net.core.bpf_jit_harden`: a non-root checker (sectop) cannot read them.
 - kernel-hardening-checker (2026-11-15, v0.6.17.1, kernel 7.3): the 16 CPU mitigation
