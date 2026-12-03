@@ -1,40 +1,35 @@
 # Scan summary
 
-Last full scan: 2026-11-22, Fedora Silverblue 44, openscap 1.4.6 (`openscap-scanner`
+Last full scan: 2026-12-03, Fedora Silverblue 44, openscap 1.4.6 (`openscap-scanner`
 1.4.6-1.fc44), scap-security-guide 0.1.82 (0.1.82-1.fc44), `ssg-fedora-ds.xml`, profile
-`cis_workstation_l2` (DRAFT). Both scans the same hour, hardening tree `1a632dd3`.
+`cis_workstation_l2` (DRAFT). Both scans the same hour, hardening tree `b5e1a880`, right
+after a second run of the applied sections changed nothing.
 Reports stay on the host; this file has rule ids and counts only.
 
 ## Counts
 
 | Result         | plain | tailored |
 |----------------|------:|---------:|
-| fail           |    83 |        8 |
-| pass           |   316 |      324 |
+| fail           |    80 |        4 |
+| pass           |   319 |      327 |
 | not applicable |    34 |       34 |
-| rules scanned  |   433 |      366 |
+| rules scanned  |   433 |      365 |
 
-Tailored = [tailoring.xml](tailoring.xml): 67 rules unselected, 11 variables set to my
-values. The tailored scan of 2026-11-22 had one rule less (365 / 323 pass):
-`sshd_limit_user_access` was unselected then, it passed in the plain scan, so it is scanned
-again since. Every tailored fail is a backlog rule (below); 9 plain fails pass with my values
-(`set-value`), 66 are unselected with a reason, `dconf_db_up_to_date` is unselected but
-passed this time (false positive that depends on image timestamps).
+Tailored = [tailoring.xml](tailoring.xml): 68 rules unselected, 11 variables set to my
+values; no unselected rule was evaluated. Every tailored fail is a backlog rule (below); 9
+plain fails pass with my values (`set-value`), 67 are unselected with a reason,
+`dconf_db_up_to_date` is unselected but passed this time (false positive that depends on
+image timestamps).
 
-## Since the last full scan (2026-11-18: fail 97, pass 302, not applicable 34)
+## Since the last full scan (2026-11-22: plain fail 83, pass 316, not applicable 34)
 
-- 16 fail -> pass: the audit rules written in the scanner's text (13: `audit_rules_execution_`
-  chacl / chcon / setfacl, `audit_rules_mac_modification_` etc_selinux / usr_share /
-  var_lib_selinux, `..._etc_sysconfig_network`, `audit_rules_privileged_commands`, `_kmod`,
-  `_usermod`, `audit_rules_suid_auid_privilege_function`, `audit_rules_sysadmin_actions`,
-  `audit_rules_usergroup_modification_pamd`), password min age (2:
-  `accounts_minimum_age_login_defs`, `accounts_password_set_min_life_existing`),
-  `dconf_db_up_to_date`.
-- 2 pass -> fail: `dconf_gnome_disable_user_list`, `journald_disable_forward_to_syslog`: the
-  copies written only for the scanner are gone (one place per setting); false positives with
-  a check command in [docs/deviations.md](../docs/deviations.md).
+- 3 fail -> pass, plain and tailored: `package_aide_installed`, `aide_build_database`,
+  `aide_check_audit_tools` (`integrity` section, applied 2026-11-22 after that scan).
+- Tailored only: `aide_periodic_cron_checking` unselected (scanner false positive row: the
+  check runs from `aidecheck.timer`, the scanner reads cron files only);
+  `sshd_limit_user_access` scanned again, pass.
 
-## The 83 plain fails by kind
+## The 80 plain fails by kind
 
 Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same section names.
 
@@ -44,9 +39,9 @@ Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same se
 | 10 | Not useful on a personal device | unselected |
 | 1  | Two accounts | unselected |
 | 34 | Changed on purpose | 27 unselected, 7 my value |
-| 15 | Scanner false positives on Silverblue | unselected |
+| 16 | Scanner false positives on Silverblue | unselected |
 | 4  | Rootless container storage | unselected |
-| 8  | Backlog | scanned: the 8 tailored fails |
+| 4  | Backlog | scanned: the 4 tailored fails |
 
 - Would break this machine: `kernel_module_overlayfs_disabled`,
   `kernel_module_usb-storage_disabled`, `package_dnsmasq_removed`, `package_httpd_removed`,
@@ -74,14 +69,12 @@ Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same se
   `audit_rules_networkconfig_modification_sethostname`,
   `audit_rules_networkconfig_modification_setdomainname`,
   `audit_rules_networkconfig_modification_etc_networkmanager_system_connections`,
-  `journald_disable_forward_to_syslog`, `dconf_gnome_disable_user_list`.
+  `journald_disable_forward_to_syslog`, `dconf_gnome_disable_user_list`,
+  `aide_periodic_cron_checking`.
 - Rootless container storage: `no_files_or_dirs_unowned_by_user`,
   `no_files_or_dirs_ungroupowned`, `file_permissions_unauthorized_world_writable`,
   `dir_perms_world_writable_sticky_bits`.
-- Backlog (not decided yet, no row): AIDE (`package_aide_installed`, `aide_build_database`,
-  `aide_check_audit_tools`, `aide_periodic_cron_checking`; since 2026-11-22 the integrity
-  section: the first three pass at the next scan, the fourth is a scanner false positive
-  row), CIS crypto-policy module
+- Backlog (not decided yet, no row): CIS crypto-policy module
   (`configure_custom_crypto_policy_cis`), umask (`accounts_umask_etc_bashrc`,
   `accounts_umask_etc_login_defs`, `accounts_umask_etc_profile`).
 
