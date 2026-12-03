@@ -2,7 +2,8 @@
 # tests for the sshd and services sections of harden-workstation.sh (stdlib + bash, no
 # root, nothing outside a temp dir): SSH server fully off (generated local sockets masked,
 # kernel arg systemd.ssh_auto=no), SSH_SERVER=on refused while no sshusers member has a
-# key, printing masked with PRINTING=off.
+# key, printing masked with PRINTING=off, avahi + passim masked with DISABLE_AVAHI=yes, a
+# failed state reset when a unit is masked.
 #
 #   python3 -I -m unittest discover -s tests -t .
 #
@@ -119,6 +120,29 @@ class Sections(unittest.TestCase):
                             'DISABLE_BLUETOOTH=no; sec_services')
         self.assertEqual(rc, 0, out)
         self.assertNotIn('cups', out)
+
+    def test_avahi_off_masks_passim_too(self):
+        rc, out = self.bash('unit_exists() { return 1; }; PRINTING=on; DISABLE_AVAHI=yes; '
+                            'DISABLE_BLUETOOTH=no; sec_services')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('MASK avahi-daemon.socket avahi-daemon.service passim.service', out)
+
+    def test_avahi_on_leaves_passim(self):
+        rc, out = self.bash('unit_exists() { return 1; }; PRINTING=on; DISABLE_AVAHI=no; '
+                            'DISABLE_BLUETOOTH=no; sec_services')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('passim', out)
+
+    def test_mask_resets_a_failed_state(self):
+        # the real mask_units (the stub above replaced it): a unit failed before the mask
+        rc, out = self.bash('eval "$(sed -n \'/^mask_units() {/,/^}/p\' "$1")"; '
+                            'systemctl() { echo "SYSTEMCTL $*" >> "$HOME/calls"; [[ $1 != is-active ]]; }; '
+                            'unit_exists() { return 0; }; unit_state() { echo enabled; }; '
+                            'mask_units passim.service; cat "$HOME/calls"')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('SYSTEMCTL mask --now passim.service', out)
+        self.assertIn('SYSTEMCTL reset-failed passim.service', out)
+        self.assertIn('masked passim.service', out)
 
 
 if __name__ == '__main__':

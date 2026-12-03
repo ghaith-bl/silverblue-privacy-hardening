@@ -30,7 +30,7 @@ set -Eeuo pipefail
 # -----------------------------------------------------------------------------
 DISABLE_USB_STORAGE="no"     # "yes" = USB flash drives / external disks stop working
 DISABLE_BLUETOOTH="no"       # "yes" = no Bluetooth headsets / game controllers
-DISABLE_AVAHI="yes"          # "no"  if you use network printers or mDNS discovery
+DISABLE_AVAHI="yes"          # "no"  if you use network printers or mDNS discovery (also passim)
 GUEST_TOOLS=(open-vm-tools-desktop open-vm-tools virtualbox-guest-additions spice-vdagent)
                              # guesttools section: VM guest agents removed from the image (rpm-ostree
                              # override remove, next boot) when this machine is not a VM; () = keep
@@ -256,7 +256,10 @@ mask_units() {
   for u in "$@"; do
     if unit_exists "$u"; then
       if [[ $(unit_state "$u") == masked* ]] && ! systemctl is-active -q "$u"; then continue; fi
-      if systemctl mask --now "$u" >/dev/null 2>&1; then log "masked $u"; changed "masked $u"
+      if systemctl mask --now "$u" >/dev/null 2>&1; then
+        log "masked $u"; changed "masked $u"
+        # a failed state from before the mask stays listed (systemctl --failed) until reset
+        systemctl reset-failed "$u" >/dev/null 2>&1 || true
       else warn "could not mask $u"; fi
     fi
   done
@@ -906,7 +909,11 @@ sec_accounts() {
 
 sec_services() {
   mask_units rpcbind.socket rpcbind.service nfs-server.service
-  if [[ $DISABLE_AVAHI == yes ]]; then mask_units avahi-daemon.socket avahi-daemon.service; fi
+  # passim (fwupd's local caching server, Fedora image): shares firmware files on the LAN and
+  # needs avahi; with avahi masked it only fails at each boot. fwupd works without it.
+  if [[ $DISABLE_AVAHI == yes ]]; then
+    mask_units avahi-daemon.socket avahi-daemon.service passim.service
+  fi
   if [[ $DISABLE_BLUETOOTH == yes ]]; then mask_units bluetooth.service; fi
   # CIS 2.1 (print server not in use): no printer here; cups-browsed adds printers it finds
   # on the network (CVE-2024-47176 chain: remote code as lp). The packages stay in the image.
