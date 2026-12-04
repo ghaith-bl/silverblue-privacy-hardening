@@ -37,11 +37,12 @@ DHCP records, the DHCP servers per network (lan box).
   reload (SIGUSR2). `IDS_RULES_UPDATE=no`: local rules only, no download.
 - Rogue DHCP and a gateway MAC change: not as rules (a new network's own DHCP server
   would alert at every join, before the network part is rewritten). In sectop's lan box
-  (step 11b2a, sectop docs/modules/lan.md): the router's MAC per network from the ARP
+  (sectop docs/modules/lan.md): the router's MAC per network from the ARP
   table against the routers accepted there (`sudo ./install.sh --lan-accept` in the
   sectop clone), the router's MAC on a second address, and a DHCP server in eve's DHCP
   records that is not the router (uplink) or not this host (VM bridge). Red alerts.
-  Ids only (HMAC with a local key): no MAC or Wi-Fi name in sectop's files or screen.
+  Network and router ids only (HMAC with a local key): no Wi-Fi name in sectop's files or
+  screen; MACs of LAN devices only in its devices box (state.json, group sectop).
 
 ## Logs (privacy)
 

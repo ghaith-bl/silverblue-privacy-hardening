@@ -8,8 +8,8 @@ services those devices expose. The second answer is meant to be acted on: each r
 service is reported together with a plain-language recommendation that can be passed
 on to the person responsible for the network.
 
-Part 1 (discovery, step 11b2b-1, 2026-11-27) and part 2 (port / service scan,
-step 11b2b-2, 2026-11-29) share one tool, one consent model and one data store.
+Part 1 (discovery, 2026-11-27) and part 2 (port / service scan, 2026-11-29) share one
+tool, one consent model and one data store.
 
 ## 2. Authorization and scope
 
@@ -113,9 +113,9 @@ before the change and removed only after `mullvad lan get` reports `block` again
 unit acts only when it exists. All of the unit's steps run in one `/bin/sh -c`, and the
 unit has no `NoNewPrivileges`: systemd starts the shell as `initrc_t`, and its exec of
 `/usr/sbin/nft` is a domain transition to `iptables_t` that NoNewPrivileges forbids. A
-first version (systemd's own exec of nft) failed with "Permission denied" (`SELINUX_ERR`,
-admin 84); the one-shell version with NoNewPrivileges still failed, as an AVC
-`nnp_transition` at every boot, and the nft steps were skipped without a word (admin 94,
+first version (systemd's own exec of nft) failed with "Permission denied" (`SELINUX_ERR`
+on the host); the one-shell version with NoNewPrivileges still failed, as an AVC
+`nnp_transition` at every boot, and the nft steps were skipped without a word (host check
 2026-12-01). Now nft runs in its own confined domain, and an nft that cannot run (exit
 126 / 127) is logged. The hostfw sets need no such care: they expire by
 themselves and are empty after every boot.
@@ -208,7 +208,7 @@ configuration (passwords, access lists, firmware age).
 - `/run/lan-scan/lan-scan.active` and `lan-scan.last` (0644, in a 0755 directory) hold
   the start and end times of a port scan only, so that sectop can tell the laptop's own
   scan from an attack (Suricata's scan signatures fire on it). Both directories are made
-  0755 explicitly: the tool runs under umask 077 (admin 84 found the first version's
+  0755 explicitly: the tool runs under umask 077 (a host check found the first version's
   `/run/hardening` at 0700, unreadable for sectop).
 - `/run/lan-scan/tool/out.jsonl` (root 0600, directory root 0700): the router tool's
   output for the length of one run, removed after it is read (and by

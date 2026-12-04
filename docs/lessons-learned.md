@@ -216,7 +216,7 @@
 - `/etc/fwupd/remotes.d/lvfs.conf` can hold `AutomaticReports=true` and
   `AutomaticSecurityReports=true` (most likely an earlier "yes" to "upload automatically in the
   future?"; the file was already changed on 2026-11-15). Then `fwupdmgr refresh` uploads
-  every unreported update by itself, also with no terminal: admin script 24
+  every unreported update by itself, also with no terminal: a host check
   (2026-11-16) sent the report of an older Secure Boot key (KEK) update that way.
 - Off for good: comment out `ReportURI` in every remote (no address = nothing to send,
   even after a "yes" by mistake) and set both `Automatic*Reports=false`

@@ -190,7 +190,7 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   User-Agent). DHCP records name other devices' MACs on the network: kept 7 days, local.
 - Not covered on purpose: other devices' own traffic on Wi-Fi (not visible to a client),
   QUIC / raw TCP leaks (look like Mullvad's obfuscation; hostfw counts them), rogue DHCP /
-  gateway MAC as rules (sectop, step 11b).
+  gateway MAC as rules (sectop's lan box does those).
 
 ## Brave: RPM, not Flatpak (not CIS)
 - Brave's own RPM repo, layered (browsers/README.md). Why: Brave's own build with the

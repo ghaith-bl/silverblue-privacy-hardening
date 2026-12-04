@@ -43,7 +43,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | hostfw mode | `sudo hostfw status` | `enforce` |
 | fixtures | `python3 -I -B -m unittest discover -s tests -p test_net_flows.py` (CI) | the evaluation, no scan |
 
-## IDS (2026-11-24, admin 74; numbers 2026-11-25)
+## IDS (2026-11-24; numbers 2026-11-25)
 
 | Check | Command | Expected |
 |-------|---------|----------|
