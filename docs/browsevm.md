@@ -241,7 +241,10 @@ in a terminal). Window closed = VM stopped.
   so the directory is `qemu`'s, type `qemu_var_run_t` (the type `svirt_t` may create
   sockets in; `chcon` at every start, /run is a tmpfs), mode 0750, group = the daily
   user's own group. After the start the socket gets that group and 0660, and directory +
-  socket get the VM's MCS pair (`chcon -l`, read from `virsh dominfo`): root and the
+  socket get the VM's MCS pair (read from `virsh dominfo`). The socket is changed through
+  one fd opened without following a link and checked first (a socket, owner `qemu`): the
+  directory is `qemu`'s, so a path could be swapped for a link to a host file between a
+  test and a chmod (2026-12-03). Root and the
   daily user can connect, the QEMU process of another VM (same Unix user `qemu`, other
   pair) cannot. Who connects owns the VM's screen and keyboard, nothing on the host. No
   TCP listener, no password needed

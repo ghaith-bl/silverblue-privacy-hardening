@@ -80,6 +80,9 @@ trap '[[ -n $TMPD ]] && rm -rf "$TMPD"' EXIT
 ok()   { printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+# guest text (serial console, virt-install) to the terminal: printable ASCII, tab and
+# newline only. A guest could send terminal escapes to the admin's console.
+plain() { LC_ALL=C tr -d '\r' | LC_ALL=C tr -cd '\11\12\40-\176'; }
 
 cmd_build() {
   local force=0 iso="" url tmp log started_net=0 state c probe kbps host
@@ -196,8 +199,8 @@ cmd_build() {
     sleep "${BROWSEVM_PROGRESS_SECS:-20}"
     size=$(du -m "$BASE" 2>/dev/null | cut -f1 || true)
     last=$(tail -c 6000 "$log" 2>/dev/null | tr '\r' '\n' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' |
-           LC_ALL=C grep -a '[[:alnum:]]' | tail -n 1 | cut -c1-100 || true)
-    [[ -n $last ]] || last="(virt-install) $(tr '\r' '\n' < "$tmp/virt-install.out" |
+           plain | LC_ALL=C grep -a '[[:alnum:]]' | tail -n 1 | cut -c1-100 || true)
+    [[ -n $last ]] || last="(virt-install) $(tr '\r' '\n' < "$tmp/virt-install.out" | plain |
                             LC_ALL=C grep -a '[[:alnum:]]' | tail -n 1 | cut -c1-90 || true)"
     printf '  %3d min  disk %5s MB  %s\n' $(( (SECONDS - t0) / 60 )) "${size:-0}" "$last"
   done
@@ -205,9 +208,9 @@ cmd_build() {
   trap - INT TERM
   if ((rc != 0)); then
     warn "virt-install failed or timed out (rc $rc):"
-    tail -n 8 "$tmp/virt-install.out" 2>/dev/null || true
+    tail -n 8 "$tmp/virt-install.out" 2>/dev/null | plain || true
     warn "last lines of $log:"
-    tail -n 25 "$log" 2>/dev/null | tr -d '\r' || true
+    tail -n 25 "$log" 2>/dev/null | plain || true
     "${V[@]}" destroy "$BUILD" >/dev/null 2>&1 || true
     "${V[@]}" undefine "$BUILD" >/dev/null 2>&1 || true
     ((started_net)) && "${V[@]}" net-destroy "$NET" >/dev/null 2>&1
@@ -223,7 +226,7 @@ cmd_build() {
 
   echo
   echo "-- checks from the install (serial console)"
-  grep -a 'BROWSEVM:' "$log" | tr -d '\r' || warn "no BROWSEVM: lines in $log"
+  grep -a 'BROWSEVM:' "$log" | plain || warn "no BROWSEVM: lines in $log"
   if grep -aq 'BROWSEVM: post done' "$log"; then
     ok "base image: $BASE ($(du -h "$BASE" | cut -f1))"
   else
@@ -291,8 +294,8 @@ cmd_update() {
     install -d -m 0755 "${INFO%/*}"
     {
       echo "built $(date +%s) $(date -Is)"
-      grep -a 'BROWSEVM: browser [a-z-]*-[0-9]' "$log" | tr -d '\r' | sed 's/^.*BROWSEVM: browser /browser /'
-      grep -a 'BROWSEVM: release ' "$log" | tr -d '\r' | sed 's/^.*BROWSEVM: release /release /'
+      grep -a 'BROWSEVM: browser [a-z-]*-[0-9]' "$log" | plain | sed 's/^.*BROWSEVM: browser /browser /'
+      grep -a 'BROWSEVM: release ' "$log" | plain | sed 's/^.*BROWSEVM: release /release /'
     } > "$INFO"
     ok "new base image: old one deleted"
     echo "-- before:"
@@ -469,10 +472,10 @@ cmd_report() {
   fi
   echo
   if grep -a 'BROWSEVM-REPORT end' "$log" >/dev/null 2>&1; then
-    sed -n '/BROWSEVM-REPORT begin/,/BROWSEVM-REPORT end/p' "$log" | tr -d '\r'
+    sed -n '/BROWSEVM-REPORT begin/,/BROWSEVM-REPORT end/p' "$log" | plain
   else
     warn "no complete report in $secs s - what the serial port got:"
-    tail -n 40 "$log" 2>/dev/null | tr -d '\r' || true
+    tail -n 40 "$log" 2>/dev/null | plain || true
   fi
   echo
   report_restore

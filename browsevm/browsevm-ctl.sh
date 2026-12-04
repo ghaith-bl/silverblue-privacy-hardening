@@ -80,28 +80,63 @@ base_at_rest() {
   if selinux_on; then restorecon -F "$BASE" 2>/dev/null || true; fi
 }
 
+# sock_give <gid> <MCS level or "">: the socket through one fd opened without following
+# a link. The directory is qemu's: QEMU could swap the socket for a link to any file
+# between a test and a chgrp / chmod by path, and root would change that file. The fd is
+# checked (a socket, owner qemu), then group, mode and level are set through
+# /proc/self/fd/N (an O_PATH fd has no fchmod). Level not set: a warning, as before.
+sock_give() {
+  python3 -I - "$SOCK" "$QEMU_USER" "$1" "$2" <<'PY'
+import os, pwd, stat, sys
+path, owner, gid, level = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+try:
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+except OSError as e:
+    sys.exit(f"browsevm-ctl: {path}: {e.strerror}")
+p = f"/proc/self/fd/{fd}"
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISSOCK(st.st_mode):
+        sys.exit(f"browsevm-ctl: {path}: not a socket, left as it is")
+    if st.st_uid != pwd.getpwnam(owner).pw_uid:
+        sys.exit(f"browsevm-ctl: {path}: owner uid {st.st_uid}, not {owner}: left as it is")
+    os.chown(p, -1, gid)
+    os.chmod(p, 0o660)
+except (OSError, KeyError) as e:
+    sys.exit(f"browsevm-ctl: {path}: {e}")
+if level:
+    try:
+        ctx = os.getxattr(p, "security.selinux").rstrip(b"\0").decode("ascii")
+        u, r, t, _ = ctx.split(":", 3)
+        os.setxattr(p, "security.selinux", f"{u}:{r}:{t}:{level}".encode("ascii"))
+    except (OSError, ValueError) as e:
+        print(f"browsevm-ctl: warning: MCS pair {level} not set on {path}: {e}")
+PY
+}
+
 # the socket is made by QEMU (owner qemu): group = the viewing user's own group, 0660.
 # Nobody else gets past the directory (0750). Directory and socket then get the MCS pair
 # of this VM, like its disk: the QEMU process of another VM (same Unix user, other pair)
-# cannot reach this VM's screen and keyboard.
+# cannot reach this VM's screen and keyboard. /run is root's: QEMU owns the directory
+# but cannot replace it, so chcon by path is fine there.
 hand_over() {
-  local gid=$1 i label level
+  local gid=$1 i label level=""
   for ((i = 0; i < SOCK_WAIT; i++)); do
     [[ -S $SOCK ]] && break
     sleep 0.5
   done
   [[ -S $SOCK ]] || return 1
-  chgrp "$gid" "$SOCK" || return 1
-  chmod 0660 "$SOCK" || return 1
   if selinux_on; then
     label=$("${V[@]}" dominfo "$DOM" 2>/dev/null | awk '/^Security label:/ { print $3 }')
     level=${label#*:*:*:}
     if [[ $level =~ ^s0:c[0-9]+,c[0-9]+$ ]]; then
-      chcon -l "$level" "$RUN" "$SOCK" || say "warning: MCS pair $level not set on $RUN"
+      chcon -l "$level" "$RUN" || say "warning: MCS pair $level not set on $RUN"
     else
       say "warning: no MCS pair in the domain's label '$label': $RUN stays s0"
+      level=""
     fi
   fi
+  sock_give "$gid" "$level"
 }
 
 # the VM's disk lives here: RAM only, a directory of the image type so QEMU may enter it
