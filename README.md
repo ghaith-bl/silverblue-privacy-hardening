@@ -244,7 +244,9 @@ else. Root stays locked.
 - `tools/check-accounts.sh <admin> <daily>` - read-only PASS / FAIL check of the account split
 - `tools/check-tailoring.py [<data stream>]` - `compliance/tailoring.xml` against the installed
   scap-security-guide (after an update, before a scan)
-- `tools/check-private-info.sh` - private data check of the tree / history before a push
+- `tools/check-private-info.sh` - private data check of the tree / history before a push:
+  machine values read live, generic patterns, a local word list (never in a repo), text
+  parts of binary files (image metadata, Exif); every image needs a reviewed sha256 rule
 - `tools/kargs-bench.sh before|after` - same numbers before and after a kernel arg trial
 - `sudo tools/lan-scan.py [--ports | --thorough ADDRESS]` - the devices on this network (ARP, nmap),
   new / gone since the last scan; with `--ports` their open ports and services, risky ones in
@@ -284,7 +286,8 @@ else. Root stays locked.
 ## Checks (CI)
 
 Every push (.github/workflows/check.yml): ASCII-only files, `bash -n`, ShellCheck
-(warnings), Python syntax, private-info check of the tree. Git history reviewed by hand:
+(warnings), Python syntax, private-info check of the tree (generic patterns), unit tests
+(`python3 -I -B -m unittest discover -s tests`). Git history reviewed by hand:
 public VPN / DNS addresses, LAN and libvirt addresses and interface names are kept on
 purpose.
 

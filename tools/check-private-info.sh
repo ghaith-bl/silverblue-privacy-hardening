@@ -12,6 +12,19 @@
 # serials) are read live from the system at run time. IDs are also found
 # without dashes, systemd-escaped (\x2d) and hex-encoded (audit proctitle).
 #
+# Words that are not on this machine (router brand / model, provider, names, a rule
+# word): one per line in a local list, never in a repo, read at every run (both modes):
+#   ${PRIVATE_INFO_WORDS:-~/.config/check-private-info/words}   (# comments, >= 3 chars)
+# Matched as whole words, case-insensitive. A list inside the scanned repo is refused.
+#
+# Binary files (images, archives): their text parts (runs of 6+ printable bytes: EXIF /
+# PNG text, PDF info) are checked like lines, in the tree and in every blob of the
+# history (JPEG / PNG: their metadata only). Exif in an image is a finding ("exif":
+# camera, time, maybe GPS: strip it). Pixels are not checked: every image in the tree is
+# a finding ("image", full sha256) until a rule in the allow file names that exact file
+# (look at it first):
+#   image    docs/img/screen-1.jpg    <sha256>
+#
 # Exit 0 = clean, 1 = findings, 2 = error. Matches are printed masked.
 #
 # As a pre-commit hook:
@@ -76,6 +89,7 @@ collect(){
 
 SELF="tools/check-private-info.sh"
 ALLOW=".private-info-allow"
+WORDS="${PRIVATE_INFO_WORDS:-${XDG_CONFIG_HOME:-$HOME/.config}/check-private-info/words}"
 
 {
   printf '\0#TREE\0'
@@ -86,8 +100,9 @@ ALLOW=".private-info-allow"
     printf '\0#HIST\0'
     git log --all -p --no-color --unified=0 --format='@@COMMIT %h' -- . ":(exclude)$SELF"
   fi
-} | MACHINE="$([ "${PRIVATE_INFO_GENERIC:-}" = 1 ] || collect)" SELF="$SELF" ALLOW="$ALLOW" python3 -c '
-import fnmatch, os, re, sys
+} | MACHINE="$([ "${PRIVATE_INFO_GENERIC:-}" = 1 ] || collect)" SELF="$SELF" ALLOW="$ALLOW" \
+    WORDS="$WORDS" python3 -I -c '
+import fnmatch, hashlib, os, re, subprocess, sys, zlib
 
 machine = []
 for row in os.environ.get("MACHINE", "").splitlines():
@@ -134,6 +149,25 @@ def id_forms(v):
 
 checks = [(k, lit(k, v)) for k, v in machine]
 
+# local word list (header): outside the repo, never printed (hits are masked like the rest)
+words_path, words = os.environ.get("WORDS", ""), []
+if words_path and os.path.isfile(words_path):
+    real, top = os.path.realpath(words_path), os.path.realpath(".")
+    if real.startswith(top + os.sep):
+        print(f"{words_path}: inside the scanned repo - keep the word list outside it",
+              file=sys.stderr)
+        sys.exit(2)
+    for n, row in enumerate(open(words_path, encoding="utf-8", errors="replace"), 1):
+        row = row.strip()
+        if not row or row.startswith("#"): continue
+        if len(row) < 3:
+            print(f"{words_path}:{n}: shorter than 3 characters, not used", file=sys.stderr)
+            continue
+        words.append(row)
+checks += [("word", re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, w.split())) + r"(?!\w)",
+                               re.I)) for w in words]
+IMAGE = re.compile(r"(?i)\.(?:png|jpe?g|gif|webp|bmp|tiff?|ico|heic|avif)$")
+
 generic = [
   ("private-key",    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
   ("wireguard-key",  r"PrivateKey\s*=\s*[A-Za-z0-9+/]{42,43}="),
@@ -178,7 +212,8 @@ allow_path = os.environ["ALLOW"]
 MACHINE_LABELS = {
     "username", "hostname", "real-name", "git-email", "home-path", "machine-id", "local-ip",
     "local-ip6", "mac", "iface", "disk-uuid", "nm-uuid", "wifi-name", "hw-serial"}
-labels = {k for k, _ in machine} | {k for k, _ in generic} | MACHINE_LABELS
+labels = ({k for k, _ in machine} | {k for k, _ in generic} | MACHINE_LABELS
+          | {"word", "image", "exif"})
 rules = []                                          # [label, glob, regex, line no, hits]
 if os.path.isfile(allow_path):
     for n, row in enumerate(open(allow_path, encoding="utf-8", errors="replace"), 1):
@@ -214,7 +249,8 @@ def report(label, path, where, value):
         passed += 1
         return
     found += 1
-    print(f"  \033[31m!!\033[0m {label:15} {where}  ->  {mask(value)}")
+    shown = value if label == "image" else mask(value)     # a hash: copy it into the allow file
+    print(f"  \033[31m!!\033[0m {label:15} {where}  ->  {shown}")
 
 def scan(path, where, line):
     for label, rx in checks:
@@ -230,6 +266,67 @@ def scan(path, where, line):
                 if ok_ip(v, line): continue
             report(label, path, where, v)
 
+def text_parts(raw):
+    # where a binary file keeps text -> [(offset, bytes)]: JPEG APPn / COM segments, PNG
+    # text / Exif chunks (zTXt unpacked); never the pixels (random bytes look like text
+    # now and then). Other binaries: the whole file
+    out = []
+    if raw[:2] == b"\xff\xd8":
+        i = 2
+        while i + 4 <= len(raw) and raw[i] == 0xFF and raw[i + 1] not in (0xD9, 0xDA):
+            n = int.from_bytes(raw[i + 2:i + 4], "big")
+            if 0xE0 <= raw[i + 1] <= 0xEF or raw[i + 1] == 0xFE:
+                out.append((i, raw[i + 4:i + 2 + n]))
+            i += 2 + n
+        return out
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        i = 8
+        while i + 12 <= len(raw):
+            n, kind = int.from_bytes(raw[i:i + 4], "big"), raw[i + 4:i + 8]
+            body = raw[i + 8:i + 8 + n]
+            if kind == b"zTXt":
+                try:
+                    body = body.split(b"\0", 1)[0] + b" " + zlib.decompress(body.split(b"\0", 1)[1][1:])
+                except (zlib.error, IndexError):
+                    pass
+            if kind in (b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
+                out.append((i, body))
+            if kind == b"IEND":
+                break
+            i += 12 + n
+        return out
+    return [(0, raw)]
+
+def scan_binary(path, where, raw):
+    # text parts of a binary file (metadata, names, comments): 6+ printable bytes
+    for off, part in text_parts(raw):
+        if part.startswith(b"Exif\0") or (raw[:8] == b"\x89PNG\r\n\x1a\n" and off and
+                                          raw[off + 4:off + 8] == b"eXIf"):
+            report("exif", path, f"{where}@{off} (camera, time, maybe GPS: strip it)", "exif")
+        for m in re.finditer(rb"[\x20-\x7e]{6,}", part):
+            scan(path, f"{where}@{off + m.start()}", m.group(0).decode("ascii"))
+
+def history_blobs():
+    # every blob in the history -> (path, content); text ones are in the HIST diff already
+    out = subprocess.run(["git", "rev-list", "--all", "--objects"], capture_output=True)
+    names = {}
+    for row in out.stdout.decode("utf-8", "replace").splitlines():
+        sha, _, path = row.partition(" ")
+        if path and path != self_path: names.setdefault(sha, path)
+    if not names: return
+    cat = subprocess.run(["git", "cat-file", "--batch"], capture_output=True,
+                         input="".join(f"{sha}\n" for sha in names).encode())
+    buf, i = cat.stdout, 0
+    while i < len(buf):
+        j = buf.index(b"\n", i)
+        head = buf[i:j].split()
+        if len(head) < 3:
+            return
+        sha, kind, size = head[0].decode(), head[1], int(head[2])
+        body, i = buf[j + 1:j + 1 + size], j + 1 + size + 1
+        if kind == b"blob":
+            yield sha, names.get(sha, "?"), body
+
 data = sys.stdin.buffer.read().decode("utf-8", "replace")
 sections = re.split(r"\x00#(TREE|META|HIST)\x00", data)
 blocks = dict(zip(sections[1::2], sections[2::2]))
@@ -244,7 +341,12 @@ for path in filter(None, blocks.get("TREE", "").split("\x00")):
         raw = open(path, "rb").read()
     except OSError:
         continue
-    if b"\x00" in raw[:8000]: continue             # binary
+    if IMAGE.search(path):
+        report("image", path, f"{path} (pixels not checked: look at it)",
+               hashlib.sha256(raw).hexdigest())
+    if b"\x00" in raw[:8000]:                       # binary: its text parts only
+        scan_binary(path, path, raw)
+        continue
     for n, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
         scan(path, f"{path}:{n}", line)
 
@@ -262,18 +364,23 @@ if "HIST" in blocks:
         if line.startswith("@@COMMIT "):  commit = line.split()[1]; continue
         if line.startswith("+++ "):       fname = line[6:] if line.startswith("+++ b/") else line[4:]; continue
         if line.startswith("+"):          scan(fname, f"{commit}:{fname}", line[1:])
+    print("\n\033[1m== History, binary files (text parts) ==\033[0m")
+    for sha, path, body in history_blobs():
+        if b"\x00" in body[:8000]:
+            scan_binary(path, f"blob {sha[:8]}:{path}", body)
 
 print()
 if rules:
     print(f"{passed} hit(s) passed by {allow_path} ({len(rules)} rules)")
     # generic mode (CI, tools/lint.sh) reads no machine values: rules for them cannot
     # match there, so they are not "unused" (a full run on the machine checks them)
-    skipped = [r for r in rules if not machine and r[0] in MACHINE_LABELS]
+    skipped = [r for r in rules if (not machine and r[0] in MACHINE_LABELS)
+               or (not words and r[0] == "word")]
     for r in rules:
         if not r[4] and r not in skipped:
             print(f"  unused rule {allow_path}:{r[3]}: {r[0]} {r[1]} {r[2].pattern}  (delete it?)")
     if skipped:
-        print(f"  {len(skipped)} rule(s) for the machine values not checked (generic mode)")
+        print(f"  {len(skipped)} rule(s) for the machine values / word list not checked")
     print()
 if not found:
     print("\033[32mclean\033[0m - nothing matched" + (" outside the allow list" if passed else ""))
