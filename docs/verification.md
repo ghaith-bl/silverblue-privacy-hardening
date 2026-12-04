@@ -104,7 +104,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | sysusers admin / daily | `m <admin> sectop` / no line |
 | mullvad lockdown | on |
 | path local/bin, local/sbin | root-owned, not group/world writable (a file the daily user owns there runs with the admin's rights) |
-| unit sectop, sectop-net, sectop-user@null, sectop-whois | active |
+| unit sectop, sectop-net, sectop-user@null, sectop-home@null, sectop-whois | active |
 | aging admin / null (INFO) | `min days 1, max days 365` each |
 | summary | `0 FAIL` |
 

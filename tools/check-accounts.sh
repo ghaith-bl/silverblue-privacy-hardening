@@ -267,7 +267,8 @@ main() {
   fi
 
   # --- sectop units
-  for u in sectop.service sectop-net.service "sectop-user@$DAILY.service" sectop-whois.socket; do
+  for u in sectop.service sectop-net.service "sectop-user@$DAILY.service" "sectop-home@$DAILY.service" \
+           sectop-whois.socket; do
     unit_file "$u" || continue
     expect "unit ${u%.*}" "$(systemctl is-active "$u")" active
   done

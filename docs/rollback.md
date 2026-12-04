@@ -6,7 +6,7 @@ Undo per section. Run from the admin (two accounts) or a root shell.
 ls /var/backups/hardening/                       # restore files from here (one folder per run
                                                  # that changed something: the files before it)
 sudo authselect disable-feature with-faillock    # PAM lockout off
-faillock --user "$USER" --reset                  # from a root shell, if locked
+faillock --user <user> --reset                   # from a root shell, if locked ($USER is root there)
 sudo sed -i 's/^minlen = .*/minlen = 14/' /etc/security/pwquality.conf   # pam: CIS length (new passwords)
 sudo systemctl unmask <unit>                     # bring a service back
 sudo rpm-ostree kargs --delete=systemd.ssh_auto=no   # sshd: systemd's local SSH socket back at the
@@ -76,6 +76,14 @@ sudo usbguard append-rule 'allow id <vid>:<pid> ...'   # one device for good (su
 sudo rm /usr/local/share/applications/brave-browser.desktop /usr/local/bin/app-unit   # appunit off
 sudo hostfw noscope observe                      # out_noscope: log only again
 sudo firewall-cmd --permanent --zone=trusted --remove-interface=lo && sudo firewall-cmd --reload   # loopback
+sudo rm /etc/modprobe.d/90-cis-blacklist.conf     # modules: the blocked ones load again
+sudo rm /etc/systemd/coredump.conf.d/90-cis.conf /etc/security/limits.d/90-cis-coredump.conf
+sudo systemctl daemon-reload                      # coredump: stored again (core limit: next login)
+sudo rm /etc/sudoers.d/90-cis && sudo visudo -c   # sudo: no use_pty, no log file, default timeout
+sudo sed -i '/pam_wheel.so use_uid group=sugroup/d' /etc/pam.d/su   # su: every user may try again
+sudo cp /var/backups/hardening/<time>/etc/audit/auditd.conf /etc/audit/ && sudo auditctl --signal reload
+                                                  # auditd: actions / ring size before (file of the
+                                                  # run that changed them; new files: no backup)
 sudo rm /etc/tmpfiles.d/90-cis-cron.conf          # cron modes no longer set at boot
 sudo rm /etc/systemd/journald.conf.d/90-cis.conf  # journald drop-in (the only place since 2026-11-21;
                                                   # also the one-month limit; deleted entries stay gone)
