@@ -1446,9 +1446,13 @@ EOF
     home=$(user_home "$u")
     # every dotfile in the home, not only shell rc (the scanner checks .gitconfig too);
     # immutable ones (the admin's shell files, accounts section) are 0640 already
+    # chmod as the owner: chmod follows a link, and the home is the user's, so a file
+    # swapped for a link after find would let root strip the bits of any file. As the
+    # user, a link to a file of someone else fails (warning, nothing changed)
     while IFS= read -r -d '' f; do
       if immutable "$f"; then warn "$f: immutable, mode left (chattr -i first)"; continue; fi
-      chmod g-wx,o-rwx "$f"; changed "$f g-wx,o-rwx"
+      if runuser -u "$u" -- chmod g-wx,o-rwx -- "$f"; then changed "$f g-wx,o-rwx"
+      else warn "$f: chmod as $u failed, mode left"; fi
     done < <(find "$home" -maxdepth 1 -type f -name '.*' -perm /0037 -print0)
     log "dotfiles in $home: 0740 or stricter"
   done
@@ -1644,13 +1648,6 @@ EOF
 
 }
 
-# CIS: chrony with configured servers. Beyond CIS: authenticated time only (NTS, RFC 8915).
-# Plain NTP can be changed on the way (certificates, log times); a pool or DHCP servers let
-# the network pick my clock. Two national time labs, both NTS, free, no sign-up:
-#   Netnod (SE) https://www.netnod.se/netnod-time/how-to-use-nts
-#   PTB (DE)    https://www.ptb.de -> Time synchronization ... NTP (ptbtime4: other site)
-# NTS-KE tcp 4460, then NTP (Netnod: udp 4123): both via the tunnel (hostfw out_new).
-# DNS only via the tunnel (netprivacy): no time sync without Mullvad, the RTC keeps time.
 ## Not CIS. Mullvad management socket (/var/run/mullvad-vpn): any local user can
 ## connect, disconnect and change settings by default. MULLVAD_MANAGEMENT_SOCKET_GROUP
 ## limits it to one group (mullvadvpn-app README, environment variables).
@@ -1708,7 +1705,7 @@ sec_kvmlan() {
   local nft=/etc/kvmlan.nft unit=/etc/systemd/system/kvmlan.service
   local br list="" rules unit_text lan
   if (( ${#MULLVAD_VM_BRIDGES[@]} == 0 )); then
-    log "MULLVAD_VM_BRIDGES empty: nothing to do (remove: README Rollback)"; return 0
+    log "MULLVAD_VM_BRIDGES empty: nothing to do (remove: docs/rollback.md)"; return 0
   fi
   if ! unit_exists mullvad-daemon.service; then
     warn "mullvad-daemon.service not found - skipped"; return 0
@@ -2276,6 +2273,13 @@ EOF
   fi
 }
 
+# CIS: chrony with configured servers. Beyond CIS: authenticated time only (NTS, RFC 8915).
+# Plain NTP can be changed on the way (certificates, log times); a pool or DHCP servers let
+# the network pick my clock. Two national time labs, both NTS, free, no sign-up:
+#   Netnod (SE) https://www.netnod.se/netnod-time/how-to-use-nts
+#   PTB (DE)    https://www.ptb.de -> Time synchronization ... NTP (ptbtime4: other site)
+# NTS-KE tcp 4460, then NTP (Netnod: udp 4123): both via the tunnel (hostfw out_new).
+# DNS only via the tunnel (netprivacy): no time sync without Mullvad, the RTC keeps time.
 sec_time() {
   write_file /etc/chrony.conf 0644 <<'EOF'
 # harden-workstation.sh time: NTS only, no pool, no servers from DHCP
@@ -2374,17 +2378,6 @@ sec_kargs() {
   log "new args work from the next boot; boot or unlock fails: previous entry in GRUB (Esc / Shift)"
 }
 
-## Not CIS here, CIS for the scanner: AIDE (CIS "AIDE installed", "filesystem integrity
-## regularly checked"; scap-security-guide aide_*) + the root drift check (review
-## 2026-11-17, D-U1; scope 2026-11-22). Package layered by hand first (rpm-ostree install
-## aide, reboot). /etc/aide.conf from integrity/aide.conf (scope + why: in that file),
-## /usr/local/sbin/harden-check, aidecheck.service + .timer (5 min after boot, daily),
-## SELinux module harden_aide_efi (aide may stat the EFI partition's file system). The
-## first run builds the database = the baseline. Every later change of a watched file,
-## also one by this script, stays yellow in sectop until the admin accepts it:
-## sudo harden-check --accept (counts per group, the unexplained ones paged, the full
-## numbered list for the daily user, its code = new baseline). Never accepts by
-## itself: a new aide.conf (other scope) is accepted the same way. Never fixes anything.
 ## Not CIS (step 8b2, 2026-11-23, asked by me; MITRE ATT&CK T1547.013 XDG autostart,
 ## T1543.002 systemd service, T1546.004 shell config): the daily user's start places, the
 ## places in a home a program can set itself to run again from.
@@ -2538,6 +2531,17 @@ sec_homelock() {
   fi
 }
 
+## Not CIS here, CIS for the scanner: AIDE (CIS "AIDE installed", "filesystem integrity
+## regularly checked"; scap-security-guide aide_*) + the root drift check (review
+## 2026-11-17, D-U1; scope 2026-11-22). Package layered by hand first (rpm-ostree install
+## aide, reboot). /etc/aide.conf from integrity/aide.conf (scope + why: in that file),
+## /usr/local/sbin/harden-check, aidecheck.service + .timer (5 min after boot, daily),
+## SELinux module harden_aide_efi (aide may stat the EFI partition's file system). The
+## first run builds the database = the baseline. Every later change of a watched file,
+## also one by this script, stays yellow in sectop until the admin accepts it:
+## sudo harden-check --accept (counts per group, the unexplained ones paged, the full
+## numbered list for the daily user, its code = new baseline). Never accepts by
+## itself: a new aide.conf (other scope) is accepted the same way. Never fixes anything.
 sec_integrity() {
   local src conf=/etc/aide.conf tool=/usr/local/sbin/harden-check state=/var/lib/harden-check
   local unit=/etc/systemd/system/aidecheck.service timer=/etc/systemd/system/aidecheck.timer
@@ -2862,9 +2866,20 @@ applied() {
 
 RUN_LIST=()
 
+# root copies files from this repo (install, cp, cat, write_file): a symbolic link in it
+# would make root copy or chmod a file outside it. Refused before any section; a link
+# committed in git shows in a review as mode 120000, an ignored one shows nowhere.
+no_links_in_repo() {
+  local here link
+  here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+  link=$(find "$here" -path "$here/.git" -prune -o -type l -print -quit)
+  [[ -z $link ]] || die "symbolic link in the repo: ${link#"$here"/} (root copies from here: remove it)"
+}
+
 main() {
   if [[ $# -eq 0 || ${1:-} == --list || ${1:-} == -h ]]; then usage; exit 0; fi
   [[ $EUID -eq 0 ]] || die "run with sudo"
+  no_links_in_repo
   if [[ -z $TARGET_USER ]]; then warn "SUDO_USER is empty - user-specific steps will be skipped"; fi
   run_sections "$@"
 }
