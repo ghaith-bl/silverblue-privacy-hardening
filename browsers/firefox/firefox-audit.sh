@@ -85,7 +85,7 @@ echo "=== INSTALL TYPE ==="
 if command -v rpm >/dev/null 2>&1 && rpm -q firefox >/dev/null 2>&1; then
     echo "rpm: $(rpm -q firefox)"
     if command -v rpm-ostree >/dev/null 2>&1; then
-        if rpm-ostree status --json 2>/dev/null | python3 -c '
+        if rpm-ostree status --json 2>/dev/null | python3 -I -c '
 import json, sys
 d = [x for x in json.load(sys.stdin)["deployments"] if x.get("booted")][0]
 sys.exit(0 if any(p.startswith("firefox") for p in d.get("requested-packages", [])) else 1)'; then
@@ -103,7 +103,7 @@ echo
 
 echo "=== SYSTEM POLICIES ($POLICY_FILE) ==="
 if [ -f "$POLICY_FILE" ]; then
-    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("policies",{})), "policies, valid JSON")' "$POLICY_FILE" 2>/dev/null; then :
+    if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("policies",{})), "policies, valid JSON")' "$POLICY_FILE" 2>/dev/null; then :
     else echo "PRESENT BUT INVALID JSON - Firefox ignores it"; fi
     echo "check about:policies -> 'Active' tab, and 'Errors' tab must be empty"
 else
@@ -129,7 +129,7 @@ echo
 
 echo "=== EXTENSIONS ==="
 if [ -f "$PROFILE/extensions.json" ] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$PROFILE/extensions.json" <<'PY'
+    python3 -I - "$PROFILE/extensions.json" <<'PY'
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))

@@ -61,7 +61,7 @@ list_profiles(){
     [ -f "$d/Preferences" ] || continue
     found=1
     printf '   %-14s  %-20s %s\n' "$(basename "$d")" \
-      "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("profile",{}).get("name","?")[:20])' "$d/Preferences" 2>/dev/null)" \
+      "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("profile",{}).get("name","?")[:20])' "$d/Preferences" 2>/dev/null)" \
       "$(du -sh "$d" 2>/dev/null | cut -f1)"
   done
   [ "$found" = 1 ] || nn "no profile with a Preferences file"
@@ -73,7 +73,7 @@ list_profiles(){
 policy_status(){
   hd "System policy"
   if [ -f "$POLICY_FILE" ]; then
-    if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$POLICY_FILE" 2>/dev/null; then
+    if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$POLICY_FILE" 2>/dev/null; then
       ok "$POLICY_FILE present, valid JSON"
     else
       er "$POLICY_FILE is NOT valid JSON - Brave ignores the whole file"
@@ -90,7 +90,7 @@ inspect(){
   [ -f "$f" ] || { er "no Preferences at ${f/#$HOME/\~}"; exit 1; }
   policy_status
   hd "Profile: $PROFILE"
-  python3 - "$f" <<'PY'
+  python3 -I - "$f" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 
@@ -127,7 +127,7 @@ apply(){
   cp -a "$f" "$bak"
   ok "backup -> ${bak/#$HOME/\~}"
 
-  python3 - "$f" <<'PY'
+  python3 -I - "$f" <<'PY'
 import json, os, sys, tempfile
 p = sys.argv[1]
 d = json.load(open(p))

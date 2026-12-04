@@ -29,7 +29,7 @@ nn(){ printf '\033[33m  !! \033[0m %s\n' "$*"; }
 er(){ printf '\033[31m  xx \033[0m %s\n' "$*" >&2; }
 hd(){ printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 
-valid_json(){ python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null; }
+valid_json(){ python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null; }
 
 brave_rpm(){
   command -v rpm >/dev/null 2>&1 && rpm -q brave-browser 2>/dev/null
@@ -67,7 +67,7 @@ brave_extension_guard(){
   local user="${SUDO_USER:-$(id -un)}" home
   home="$(getent passwd "$user" | cut -d: -f6)"
   local missing
-  missing="$(python3 - "$BRAVE_SRC" "$home/.config/BraveSoftware/Brave-Browser" <<'PY'
+  missing="$(python3 -I - "$BRAVE_SRC" "$home/.config/BraveSoftware/Brave-Browser" <<'PY'
 import glob, json, os, sys
 pol = json.load(open(sys.argv[1]))
 if "*" not in pol.get("ExtensionInstallBlocklist", []):

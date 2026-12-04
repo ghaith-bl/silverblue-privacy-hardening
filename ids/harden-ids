@@ -384,6 +384,12 @@ def proc_mem(pid):
     return out
 
 
+def plain(v, limit):
+    """eve.json text for the terminal: printable characters only, at most limit (a rule's
+    msg or a field could hold terminal escapes)."""
+    return ''.join(c for c in str(v) if c.isprintable())[:limit]
+
+
 def eve_summary(path, hours=24):
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
     sigs, kinds = {}, collections.Counter()
@@ -406,15 +412,16 @@ def eve_summary(path, hours=24):
                 continue
             if ts < since:
                 continue
-            kind = ev.get('event_type', '?')
+            kind = plain(ev.get('event_type', '?'), 30)
             kinds[kind] += 1
-            if kind != 'alert':
+            a = ev.get('alert')
+            if kind != 'alert' or not isinstance(a, dict):
                 continue
-            a = ev.get('alert', {})
-            key = (a.get('severity', 3), a.get('signature_id', 0))
-            s = sigs.setdefault(key, {'msg': a.get('signature', '?'), 'n': 0, 'src': set()})
+            key = (plain(a.get('severity', 3), 3), plain(a.get('signature_id', 0), 12))
+            s = sigs.setdefault(key, {'msg': plain(a.get('signature', '?'), 70), 'n': 0,
+                                      'src': set()})
             s['n'] += 1
-            s['src'].add(ev.get('src_ip', '?'))
+            s['src'].add(plain(ev.get('src_ip', '?'), 45))
     return sigs, kinds, None
 
 
@@ -471,7 +478,7 @@ def cmd_status(_argv):
     for (sev, sid), s in sorted(sigs.items(), key=lambda kv: (kv[0][0], -kv[1]['n']))[:15]:
         src = sorted(s['src'])
         print('  sev %s  %5d x  sid %-8s %s  (from %s%s)' % (
-            sev, s['n'], sid, s['msg'][:70], ', '.join(src[:3]),
+            sev, s['n'], sid, s['msg'], ', '.join(src[:3]),
             ' +%d' % (len(src) - 3) if len(src) > 3 else ''))
     return 0
 

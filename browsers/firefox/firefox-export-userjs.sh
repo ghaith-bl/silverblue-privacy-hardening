@@ -33,7 +33,7 @@ list(){
     [ -f "$r/profiles.ini" ] || continue
     found=1
     echo "== ${r/#$HOME/\~}"
-    python3 - "$r" <<'PY'
+    python3 -I - "$r" <<'PY'
 import configparser, os, sys, time
 root = sys.argv[1]
 ini = configparser.RawConfigParser(); ini.optionxform = str
@@ -86,7 +86,7 @@ export_js(){
   done
   [ -n "$dir" ] || { echo "profile '$name' not found - see --list" >&2; exit 1; }
 
-  FF_DIR="$HERE" python3 - "$dir" "$out" <<'PY'
+  FF_DIR="$HERE" python3 -I - "$dir" "$out" <<'PY'
 import os, re, sys, time
 src, out = sys.argv[1], sys.argv[2]
 

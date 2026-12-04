@@ -33,7 +33,7 @@ hd(){ printf '\n=== %s ===\n' "$*"; }
 show_policy_file(){  # path
   if [ -f "$1" ]; then
     echo "-- $1  ($( [ -L "$1" ] && echo symlink || echo file ))"
-    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), indent=2, sort_keys=True))' "$1" 2>/dev/null \
+    python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), indent=2, sort_keys=True))' "$1" 2>/dev/null \
       || echo "   INVALID JSON - the browser ignores this file"
   fi
 }
@@ -60,7 +60,7 @@ done
 hd "BRAVE - profiles"
 for root in "${BRAVE_ROOTS[@]}"; do
   [ -d "$root" ] || continue
-  python3 - "$root" <<'PY'
+  python3 -I - "$root" <<'PY'
 import json, os, sys, glob
 
 root = sys.argv[1]
@@ -157,7 +157,7 @@ done
 hd "FIREFOX - profiles"
 for root in "${FF_ROOTS[@]}"; do
   [ -d "$root" ] || continue
-  python3 - "$root" <<'PY'
+  python3 -I - "$root" <<'PY'
 import glob, json, os, re, sys
 
 root = sys.argv[1]
@@ -230,7 +230,7 @@ echo "=== END ==="
 } > "$OUT" 2>&1
 
 # last safety net: mask home paths / username / hostname if anything slipped through
-python3 - "$OUT" <<'PY'
+python3 -I - "$OUT" <<'PY'
 import os, re, socket, sys, getpass
 p = sys.argv[1]; s = open(p).read()
 home = os.path.expanduser("~")

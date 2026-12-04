@@ -369,5 +369,41 @@ class Section(unittest.TestCase):
         self.assertIn('listed', out)
 
 
+class EveSummary(unittest.TestCase):
+    """harden-ids status: eve.json text reaches the terminal as printable text only."""
+
+    def test_plain_text_only(self):
+        now = HI.datetime.datetime.now(HI.datetime.timezone.utc)
+        ts = now.strftime('%Y-%m-%dT%H:%M:%S.000000+0000')
+        lines = [
+            {'timestamp': ts, 'event_type': 'alert', 'src_ip': '192.0.2.7',
+             'alert': {'severity': 2, 'signature_id': 9000001,
+                       'signature': 'LOCAL test \x1b]0;title\x07\x1b[2Jmsg'}},
+            {'timestamp': ts, 'event_type': 'alert', 'src_ip': None,
+             'alert': {'severity': 2, 'signature_id': 9000001, 'signature': 'x'}},
+            {'timestamp': ts, 'event_type': 'alert', 'alert': 'not an object'},
+            {'timestamp': ts, 'event_type': {'odd': 1}},
+            ['not', 'an', 'object'],
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'eve.json')
+            with open(path, 'w', encoding='utf-8') as f:
+                for ev in lines:
+                    f.write(json.dumps(ev) + '\n')
+            sigs, kinds, err = HI.eve_summary(path)
+        self.assertIsNone(err)
+        self.assertEqual(kinds['alert'], 3)
+        self.assertEqual(sum(kinds.values()), 4)
+        (key, s), = sigs.items()
+        self.assertEqual(key, ('2', '9000001'))
+        self.assertEqual(s['n'], 2)
+        self.assertNotIn('\x1b', s['msg'])
+        self.assertNotIn('\x07', s['msg'])
+        self.assertTrue(s['msg'].startswith('LOCAL test ]0;title[2Jmsg'))
+        self.assertEqual(sorted(s['src']), ['192.0.2.7', 'None'])
+        for k in kinds:
+            self.assertTrue(k.isprintable())
+
+
 if __name__ == '__main__':
     unittest.main()

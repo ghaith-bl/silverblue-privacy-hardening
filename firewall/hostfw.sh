@@ -136,6 +136,9 @@ uplink_gateways() {   # prints "dev gw" for IPv4 default routes not on the tunne
           for (i = 1; i < NF; i++) { if ($i == "dev") d = $(i+1); if ($i == "via") g = $(i+1) }
           if (d != "" && g != "") print d, g }' |
     while read -r dev gw; do
+        # an IPv4 route via an IPv6 next hop ("via inet6 fe80::1") has no router4 address;
+        # nft would fail on it and set -e would end sync after the router4 flush
+        [[ $gw =~ $IP4_RE ]] || continue
         is_excluded_if "$dev" || echo "$dev $gw"
     done
 }
