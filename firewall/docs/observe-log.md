@@ -125,8 +125,8 @@ Counters reset every boot -> use `hostfw report` (reads kernel journal).
   runs (design first: user cgroups are writable by the user).
 
 ## 2026-10-26 evening: Proton drops on wifi, switch to Mullvad
-- Proton dropped every few minutes on wifi. The router moves the laptop between its
-  5 GHz and 2.4 GHz networks (WNM, beacon loss); each move restarts DHCP on the uplink.
+- Proton dropped every few minutes on wifi. Wi-Fi roaming (WNM, beacon loss) restarted
+  DHCP on the uplink each time.
   21:53:47 HFW-OUT-KS: transport (MARK=0xea13b2c) to the server on pvpnksintrf0 ->
   the client's host route to the server was gone, transport hit the kill switch dummy.
   Also with hostfw in observe -> not hostfw.
@@ -207,7 +207,7 @@ Counters reset every boot -> use `hostfw report` (reads kernel journal).
 - Result: no leak. Two layers: excluded flow stayed in the tunnel; on the uplink out_wg
   skips split tunneling -> out_leak (rejected in enforce).
 - IN-NOISE this boot (`journalctl -k -b -g '^HFW-IN-NOISE'`, sender MAC + address): 359 from
-  the TV (UDP 25860 broadcast, see Expected), 1 from a device with a random MAC.
+  one LAN device (a UDP broadcast every few seconds), 1 from a device with a random MAC.
 
 ## 2026-11-05: out_split (split tunneling rejected in every mode)
 - Finding (as the daily user, account split): `/usr/bin/mullvad-exclude` is setuid root and

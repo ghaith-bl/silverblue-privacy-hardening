@@ -466,7 +466,7 @@ cmd_status() {
     echo "router4:       $(set_elems router4)"
     echo "router_admin4: $(set_elems router_admin4)"
     echo "lan_allow4:    $(set_elems lan_allow4)"
-    echo "lan_scan4:     $(set_elems lan_scan4 2>/dev/null || echo "- (old ruleset)")  (port scan window: tools/lan-scan.py --ports)"
+    echo "lan_scan4:     $(set_elems lan_scan4 2>/dev/null || echo "- (old ruleset)")  (window: tools/lan-scan.py --ports / --router-tool)"
     echo
     cmd_counters
 }

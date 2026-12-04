@@ -134,7 +134,8 @@ Watch for:
 - `HFW-OUT-LEAK` from uid 1000 -> program around the tunnel (or split tunneling)
 - `HFW-OUT-DNS` -> app with hardcoded resolver (inside tunnel = not a leak, still bypasses resolved)
 - `HFW-OUT-LAN` udp 547 -> ff02::1:2 -> NM DHCPv6 solicit (expected, router uses SLAAC)
-- `HFW-OUT-LAN` IGMP -> multicast membership reports (expected, MLDv2 allowed for NDP)
+- `HFW-OUT-LAN` IGMP -> IPv4 multicast membership reports (expected, stay blocked; IPv6's
+  MLDv2 reports are allowed: neighbor discovery needs them)
 - `HFW-OUT-DISCO` brave / steam -> expected, keep blocked
 - `HFW-IN-LAN` -> who on the LAN tries to reach me
 - `HFW-OUT-NEW` -> every new flow via tunnel (allowed): who talks to what. Not in report top flows

@@ -36,8 +36,8 @@ rate limit   10/min burst 20 per rule (noise: 6/min burst 10) -> counters are ex
 | `router_admin4` | `hostfw router-open [MIN]` | gw . 80, gw . 443 with timeout |
 | `lan_allow4` | edit `hostfw.nft` | static `ip . proto . port` exceptions |
 | `noscope_cg` | hostfw-noscope.service (every 5 s, on a change) | GNOME Shell's cgroup ids (`socket cgroupv2 level 5`) |
-| `lan_scan_cg` | `tools/lan-scan.py --ports` (timeout = window) | the port scan's own scope, `system.slice/lan-scan-<stamp>.scope` (`socket cgroupv2 level 2`) |
-| `lan_scan4` | `tools/lan-scan.py --ports` (timeout = window) | the LAN devices under scan |
+| `lan_scan_cg` | `tools/lan-scan.py --ports`, `--router-tool` (timeout = window) | the port scan's own scope, `system.slice/lan-scan-<stamp>.scope` (`socket cgroupv2 level 2`) |
+| `lan_scan4` | `tools/lan-scan.py --ports`, `--router-tool` (timeout = window) | the LAN devices under scan; the router only for the router tool (its slice `system-lanscantool.slice` in `lan_scan_cg`) |
 
 ## output
 
@@ -49,10 +49,10 @@ rate limit   10/min burst 20 per rule (noise: 6/min burst 10) -> counters are ex
 | 4 | out_noscope | GNOME Shell cgroup (set noscope_cg), not established | count + log, own switch `enforce_noscope` | HFW-OUT-NOSCOPE |
 | 5 | out_lan_scan | the scan's scope (set lan_scan_cg) -> set lan_scan4, IPv4 | accept + log | HFW-OUT-LAN-SCAN |
 | 6 | out_dns_vpn | tcp/udp 53,853 -> vpn_dns4 via wg0-mullvad | accept, counted | - |
-| 7 | out_dns_vm | tcp/udp 53,853 via virbr0 | accept | - |
+| 7 | out_dns_vm | tcp/udp 53,853 via if_vm (virbr0, virbr-browse) | accept | - |
 | 8 | out_dns | any other tcp/udp 53,853 | deny | HFW-OUT-DNS |
 | 9 | out_disco | udp 137,138,1900,3702,5351,5353,5355,27036 / tcp 5355,5357,5358,27036,27037 | deny | HFW-OUT-DISCO |
-| 10 | out_share | tcp 21,111,139,445,548,2049 / udp 69,111,2049, not via virbr0 | deny | HFW-OUT-SHARE |
+| 10 | out_share | tcp 21,111,139,445,548,2049 / udp 69,111,2049, not via if_vm | deny | HFW-OUT-SHARE |
 | 11 | out_new | oif in if_vpn, ct new | accept + log | HFW-OUT-NEW |
 | 12 | out_trusted | oif in if_trusted | accept | - |
 | 13 | out_wg | meta mark in wg_fwmark, ct mark not 0xf41 | accept, counted | - |
@@ -110,7 +110,7 @@ observe-log.md (2026-11-01, 2026-11-05).
 | 2 | fwd_vm_new | if_vm -> wg0-mullvad, ct new | accept + log | HFW-FWD-VM-NEW |
 | 3 | fwd_vm_vpn | if_vm -> wg0-mullvad | accept | - |
 | 4 | fwd_vm_iso | if_vm_iso -> anything else; anything -> if_vm_iso (new) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 5 | fwd_vm_cross | if_vm -> if_vm (virbr0 <-> virbr0) | accept | - |
+| 5 | fwd_vm_cross | if_vm -> if_vm (after fwd_vm_iso: virbr0 <-> virbr0 only) | accept | - |
 | 6 | fwd_vm_lan | if_vm -> anything else (LAN, uplink) | deny | HFW-FWD-VM-LAN |
 | 7 | fwd_in | any other new forwarded flow | deny | HFW-FWD-IN |
 
@@ -121,7 +121,7 @@ observe-log.md (2026-11-01, 2026-11-05).
 | 1 | in_est | ct established,related | pass | - |
 | 2 | in_lo | iif lo | pass | - |
 | 3 | in_disco | udp 137 138 1900 3702 5351 5353 5355 27036, tcp 5355 5357 5358 27036 27037 (any interface, VM bridges too) | drop in every mode, counted | - |
-| 4 | in_vm | iif virbr0 | pass (libvirt zone decides) | - |
+| 4 | in_vm | iif in if_vm (virbr0, virbr-browse) | pass (libvirt zone decides) | - |
 | 5 | in_ndp6 | icmpv6 RA, NS, NA, MLD query | pass | - |
 | 6 | in_dhcp4 | udp 67 -> 68 | pass | - |
 | 7 | in_noise | not wg0-mullvad, broadcast / multicast | pass + sampled log | HFW-IN-NOISE |

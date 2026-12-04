@@ -124,7 +124,7 @@
 - NetworkManager sets `rp_filter = 2` itself on multihomed hosts -> strict `1` is not worth it with a VPN.
 - VM traffic goes through the host -> with the kill switch active, VMs have no internet either (expected).
 - A routing kill switch (Proton: dummy default route + host route to the server) breaks
-  when DHCP restarts on wifi roaming (router band steering): the host route goes away,
+  when DHCP restarts on wifi roaming: the host route goes away,
   transport hits the dummy. Mullvad's kill switch is an nftables table, its routing uses
   a mark: no host route to lose (2026-10-26).
 - Changing the VPN client means testing the VMs again: Mullvad's LAN block (Allow LAN off)

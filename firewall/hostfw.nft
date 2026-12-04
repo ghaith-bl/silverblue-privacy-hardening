@@ -5,6 +5,7 @@
 #   inet firewalld        -> ingress owner (zones), untouched
 #   inet hostfw (this)    -> egress, forward, inbound logging + discovery drop
 #   inet mullvad          -> Mullvad app kill switch (lockdown), untouched
+#   inet kvmlan           -> marks host <-> VM packets for Mullvad's split tunnel (kvmlan section)
 #   ip libvirt_network    -> untouched
 #
 # Every base chain on a hook runs. drop/reject = final.
@@ -110,18 +111,19 @@ table inet hostfw {
 
 	# LAN port / service scan (tools/lan-scan.py --ports): a short window for the scan's
 	# own transient scope (system.slice/lan-scan-<stamp>.scope, level 2) to the devices
-	# found on this network. Both sets fill per scan with a timeout (the window closes by
-	# itself), lan-scan.py and lan-scan-restore.service flush them at the end.
+	# found on this network; --router-tool: the same window for the router tool's slice
+	# (system-lanscantool.slice) to the router only. Both sets fill per run with a timeout
+	# (the window closes by itself), lan-scan.py and lan-scan-restore.service flush them.
 	set lan_scan4 {
 		type ipv4_addr
 		flags timeout
-		comment "LAN devices under a port scan; filled by: tools/lan-scan.py --ports"
+		comment "LAN devices under a port scan, or the router; filled by: tools/lan-scan.py --ports / --router-tool"
 	}
 
 	set lan_scan_cg {
 		typeof socket cgroupv2 level 2
 		flags timeout
-		comment "the port scan's own scope (system.slice/lan-scan-*.scope); filled by: tools/lan-scan.py --ports"
+		comment "the scan's scope or the router tool's slice; filled by: tools/lan-scan.py --ports / --router-tool"
 	}
 
 	set lan6 {
