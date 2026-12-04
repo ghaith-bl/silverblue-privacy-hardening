@@ -102,6 +102,7 @@ class PrivateInfo(unittest.TestCase):
         rc, out = self.check('--tree')
         self.assertEqual(rc, 1, out)
         self.assertIn('word', out)
+        self.assertIn('(word list line 2)', out)       # which line of the list, not the word
         self.assertNotIn(WORD.lower(), out.lower())
 
     def test_word_whole_word_only(self):

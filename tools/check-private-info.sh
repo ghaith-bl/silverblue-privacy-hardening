@@ -15,7 +15,8 @@
 # Words that are not on this machine (router brand / model, provider, names, a rule
 # word): one per line in a local list, never in a repo, read at every run (both modes):
 #   ${PRIVATE_INFO_WORDS:-~/.config/check-private-info/words}   (# comments, >= 3 chars)
-# Matched as whole words, case-insensitive. A list inside the scanned repo is refused.
+# Matched as whole words, case-insensitive; a hit names the list line it came from. A
+# list inside the scanned repo is refused.
 #
 # Binary files (images, archives): their text parts (runs of 6+ printable bytes: EXIF /
 # PNG text, PDF info) are checked like lines, in the tree and in every blob of the
@@ -163,9 +164,10 @@ if words_path and os.path.isfile(words_path):
         if len(row) < 3:
             print(f"{words_path}:{n}: shorter than 3 characters, not used", file=sys.stderr)
             continue
-        words.append(row)
-checks += [("word", re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, w.split())) + r"(?!\w)",
-                               re.I)) for w in words]
+        words.append((n, row))
+# a hit names the line of the list it came from (the word itself stays masked)
+word_checks = [(n, re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, w.split())) + r"(?!\w)",
+                              re.I)) for n, w in words]
 IMAGE = re.compile(r"(?i)\.(?:png|jpe?g|gif|webp|bmp|tiff?|ico|heic|avif)$")
 
 generic = [
@@ -256,6 +258,9 @@ def scan(path, where, line):
     for label, rx in checks:
         m = rx.search(line)
         if m: report(label, path, where, m.group(0))
+    for n, rx in word_checks:
+        m = rx.search(line)
+        if m: report("word", path, f"{where} (word list line {n})", m.group(0))
     for label, rx in generic:
         for m in rx.finditer(line):
             v = m.group(0)
