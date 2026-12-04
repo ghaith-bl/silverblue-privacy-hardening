@@ -27,6 +27,9 @@ def main(argv):
     except (OSError, ET.ParseError) as e:
         print('check-tailoring: %s' % e)
         return 2
+    if t is None or not t.get('extends'):
+        print('FAIL %s: no Profile with an extends attribute' % TAILORING)
+        return 1
     base = next((p for p in bench.iter(X + 'Profile') if p.get('id') == t.get('extends')), None)
     if base is None:
         print('FAIL base profile not in %s: %s' % (ds, t.get('extends')))
@@ -42,7 +45,10 @@ def main(argv):
         ref = el.get('idref')
         if el.tag == X + 'select':
             n_sel += 1
-            if ref not in rules:
+            if el.get('selected') != 'false':
+                print('FAIL select of %s is not selected="false" (only unselects here)' % ref)
+                bad += 1
+            elif ref not in rules:
                 print('FAIL unselected rule not in the data stream: %s' % ref); bad += 1
             elif ref not in selected:
                 print('FAIL unselected rule not selected in the base profile: %s' % ref); bad += 1

@@ -66,7 +66,7 @@ studying, testing and adding, and this page changes with it.
 - **I check.** sectop shows what goes out and what tries to come in; audit rules record
   sensitive changes.
 
-## What is in place (host measured 2026-11-18)
+## What is in place (host measured 2026-12-03)
 - three firewall layers: firewalld (inbound: zone `drop`), Mullvad lockdown (nothing
   outside the VPN tunnel, also while disconnected), hostfw from this repo (outbound by
   destination, port and program scope; the LAN blocked; every leak logged)
@@ -92,7 +92,9 @@ studying, testing and adding, and this page changes with it.
   mDNS (avahi masked), no firmware sharing on the LAN (passim masked)
 - detection: auditd (53 rules + two per setuid program, locked until reboot), journald,
   AIDE on /etc, /boot, root's scripts and crontabs + a daily root check (boot files = the
-  image, sudoers, accounts; integrity section), sectop (live view)
+  image, sudoers, accounts; integrity section), Suricata on the uplink and the VM bridges
+  (watches, never drops; ids section), the daily home's start places locked or watched
+  (homelock), sectop (live view)
 
 ## Reference
 
@@ -146,12 +148,14 @@ Tor, Qubes and Tails list the same kind of limits.
 | sysctl, modules, guesttools, kargs, autoupdate | A2: the step from a user to the kernel / root (kargs `iommu`: A7 DMA devices; `rd.shell=0`: a person at the console) |
 | coredump | secrets in crash dumps (A2, A8) |
 | journald, auditd, audit-rules (+ sectop) | detection (A8); keeping logs is a G1 cost |
+| ids (+ sectop) | detection (A3 on the LAN: scans, rogue DHCP, known exploits; A1 in a VM that turned bad); never blocks |
 | integrity (+ sectop) | detection (A8, A7): any changed file in /etc, /boot, root's scripts, crontabs stays yellow until I accept it; an initramfs that is not the image's copy |
 | gnome | a person at an unlocked laptop; media that start by themselves |
 | sudo, su, pam, accounts | A2 reaching the admin / root; guessing at the lock screen |
 | pwage | compliance only: no direct adversary |
 | services, sshd, loopback, hostfw (firewall/) | A3; data sent out by A2; leaks outside the tunnel |
 | cron, perms | persistence; reading other config |
+| homelock (+ sectop) | A2 persistence in the daily home (autostart, user units, shell files); what stays writable is watched |
 | mic, netprivacy, browsers/ | A2 listening; A1 / A3 / A5 tracking (MAC, hostname, DHCP ids) |
 | mullvad, time | A4; a local user changing the VPN; clock attacks on certificates |
 | kvmlan | none by itself: lets VMs work with the LAN blocked |
@@ -175,7 +179,7 @@ Tor, Qubes and Tails list the same kind of limits.
   extension's proxy is on; an observer of both ends of a connection can correlate timing
   (Tor's own design papers say Tor does not defend against this)
 
-### Risks I accept, and why (state 2026-11-18)
+### Risks I accept, and why (state 2026-12-03)
 - root: detection, not prevention. `kernel.yama.ptrace_scope = 3` closes the easiest way
   into another program's memory and makes the rest harder; root still has others (run as
   the user and ask its Secret Service over D-Bus, eBPF, uprobes, change the sysctl file

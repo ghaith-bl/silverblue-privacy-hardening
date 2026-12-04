@@ -236,8 +236,8 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   Cost: no Adiantum / Serpent / Twofish LUKS volumes, no BlueZ mesh, no iwd, no
   `cryptsetup benchmark` for ciphers. Undo: `rpm-ostree kargs --delete=...`, reboot.
 - Audit rule `af-alg` kept after the block: every hit is a failed try (a program that
-  needs it, or a probe). My design, not from CIS or Red Hat. Rules: ~72 (73 with
-  `mullvad-exclude` in the setuid list, 2026-11-01).
+  needs it, or a probe). My design, not from CIS or Red Hat. Rules: 53 + two per setuid /
+  setgid program of the image (105 on this host with 26 programs, 2026-12-03).
 - `page_alloc.shuffle=1` (kargs, 2026-11-01): random page allocator free lists. Built in
   (`CONFIG_SHUFFLE_PAGE_ALLOCATOR`), off by default. Cost: none expected.
 - `rd.shell=0 rd.emergency=halt` (kargs, 2026-11-01): initramfs failure halts, no root
@@ -308,12 +308,13 @@ Most FAIL rows are Fedora build options (signed Fedora kernel, not changed here)
   also if a kernel build changes the default; with `iommu.strict=1` every group type is
   `DMA`). Host before (2026-11-24): DMAR on, IRQ remapping x2apic, 16 groups `DMA`,
   fwupd HSI Iommu + PrebootDma enabled. Check: docs/verification.md "IOMMU".
-- `efi=disable_early_pci_dma` (kargs, trial from 2026-11-24, `EARLY_PCI_DMA_OFF=yes`): the
-  EFI stub clears bus mastering on every PCI bridge before it leaves the firmware, so no
-  device can do DMA in the short window before the kernel's IOMMU is up (the firmware's
-  pre-boot DMA protection ends there). Some machines do not boot with it (a device the
-  boot needs, such as the disk, does DMA too early). After the first boot check: boot,
-  LUKS unlock, USB keyboard at GDM, Wi-Fi, NVMe. Fails: previous entry in GRUB, then
+- `efi=disable_early_pci_dma` (kargs, since 2026-11-24, every boot fine here,
+  `EARLY_PCI_DMA_OFF=yes`): the EFI stub clears bus mastering on every PCI bridge before
+  it leaves the firmware, so no device can do DMA in the short window before the kernel's
+  IOMMU is up (the firmware's pre-boot DMA protection ends there). Some machines do not
+  boot with it (a device the boot needs, such as the disk, does DMA too early). After the
+  first boot check: boot, LUKS unlock, USB keyboard at GDM, Wi-Fi, NVMe. Fails: previous
+  entry in GRUB, then
   `EARLY_PCI_DMA_OFF=no` and `rpm-ostree kargs --delete=efi=disable_early_pci_dma`.
 
 Not taken:

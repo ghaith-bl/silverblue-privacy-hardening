@@ -6,7 +6,8 @@
 #   tools/kargs-bench.sh before              on the old boot
 #   tools/kargs-bench.sh after               on the new boot
 #   VM=<name> SSH_HOST=<host> tools/kargs-bench.sh before
-#                                            + VM boot to ssh (sudo virsh asks once)
+#                                            + VM boot to ssh (sudo virsh: from an
+#                                            account with sudo; the daily user has none)
 #
 # As my user, not root (rootless podman). Same conditions both times: on power, a few
 # minutes after login, the same apps open. Writes ~/kargs-bench/<label>-<date>.txt

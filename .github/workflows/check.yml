@@ -23,12 +23,11 @@ jobs:
           shellcheck --version | head -2
           tools/lint.sh
 
-      # browsevm viewer relay (beta): bytes / fds in order, busy compositor, limits;
-      # netprivacy dispatcher hook with a fake nmcli: new profile fixed, others untouched;
-      # harden-workstation.sh run (sourced, test sections only): a file changes only when
-      # its content differs, a failed command stops the run with section / line, summary;
-      # audit rules in the text scap-security-guide 0.1.82 matches, path rules per arch;
-      # integrity: aide.conf in that form too, unit = harden-check, its checks on temp files
-      # net-flows.sh --evaluate: saved nmap / counter fixtures against the flow table (no scan)
+      # every tests/test_*.py, stdlib only, no root, no network: harden-workstation.sh run
+      # (sourced, test sections), kargs, sshd services, repo links; audit rules and aide.conf
+      # in the text scap-security-guide 0.1.82 matches, harden-check on temp files; ids (net
+      # part, rules, made-up capture, eve summary); lan-scan; tailoring; netprivacy hook
+      # (fake nmcli); browsevm viewer relay and socket hand-over; hostfw gateways;
+      # check-private-info in temp repos; net-flows.sh --evaluate on saved fixtures (no scan)
       - name: tests (python3 -m unittest)
         run: python3 -I -B -m unittest discover -s tests -v

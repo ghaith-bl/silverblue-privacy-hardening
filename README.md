@@ -111,6 +111,8 @@ sudo ./harden-workstation.sh all
 | `FIRMWARE_METADATA_REFRESH` | `yes` | `autoupdate`: firmware metadata (LVFS) on `FIRMWARE_METADATA_CALENDAR` (Fedora's timer: every hour); firmware itself is never installed by itself |
 | `FIRMWARE_METADATA_CALENDAR` | `*-*-1/2` | `autoupdate`: systemd `OnCalendar` of `fwupd-refresh.timer`: every second day (odd days, 00:00 + up to 1 h) |
 | `FIRMWARE_REPORTS`     | `no`       | `autoupdate`: fwupd sends no reports to LVFS (report address removed, nothing automatic); other = leave |
+| `IDS`                  | `on`       | `ids`: Suricata (watches, never drops) on the uplink and the VM bridges, never the tunnel; `off` = stopped + disabled, files stay |
+| `IDS_RULES_UPDATE`     | `weekly`   | `ids`: ET Open (chosen categories) through the tunnel, as user suricata; `no` = local rules only |
 | `APP_UNITS`            | `(brave-browser)` | desktop ids `appunit` starts as their own service; `()` = none |
 | `ADMIN_USER`           | `""` (env) | `accounts`: text-console admin; `""` = one account |
 | `DAILY_USER`           | `""` (env) | `accounts`: GNOME daily user, no sudo; also the user of the desktop steps. Give it to every run from the admin |
@@ -258,6 +260,15 @@ else. Root stays locked.
 
 ## Planned
 
+- 0.2.1: browsevm checks the browser version it got; homelock sets its immutable flags
+  through a walk that follows no link (now: chattr on paths, a short race inside chattr);
+  sectop's whois unit gets an address deny list (needs a host test of the DNS path)
+- 0.2.2: every section tested end to end in a VM, the live-network ones too
+- after a VM test: an exec allowlist for the daily user (fapolicyd, or an SELinux confined
+  user); Tor Browser in browsevm; a signed unified kernel image once Fedora's sealed images
+  are official ([THREAT_MODEL](docs/THREAT_MODEL.md))
+- admin scripts: nothing left running after a script ends; sudo from a root-owned export of
+  the checked tree, not from the admin's clone
 - only if a network ever blocks Mullvad's Direct API access: hostfw mirrors what
   `inet mullvad` allows, and Bridges / Encrypted DNS proxy go back on
 
