@@ -147,6 +147,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | journal not forwarded | `systemd-analyze cat-config systemd/journald.conf \| grep ForwardToSyslog`; `ls /etc/systemd/journald.conf` | `ForwardToSyslog=no` (90-cis.conf); no such file (one place per setting) |
 | no login user list | `DCONF_PROFILE=gdm dconf read /org/gnome/login-screen/disable-user-list`; `ls /etc/dconf/db/distro.d/` | `true`; no `90-cis-hardening` (db `gdm` only) |
 | sysctl | `sysctl kernel.yama.ptrace_scope kernel.kexec_load_disabled fs.suid_dumpable` | `PTRACE_SCOPE`, `1`, `0` |
+| sysctl: every key | the section itself (2026-12-05): after `sysctl --system` it reads every key of `/etc/sysctl.d/90-hardening.conf` live (`sysctl -n`) | `sysctl: all N keys live as ... says`; a key that differs or is missing stops the section, named with wanted vs live |
 | sysctl: attack surface | `sysctl kernel.io_uring_disabled dev.tty.ldisc_autoload fs.protected_fifos fs.protected_regular kernel.sysrq kernel.warn_limit kernel.oops_limit` | `2`, `0`, `2`, `2`, `0`, `100`, `100` |
 | sysctl: mmap bits | `sudo sysctl vm.mmap_rnd_bits vm.mmap_rnd_compat_bits` (root only, 0600) | `32`, `16` |
 | password quality | `echo 'Password123' \| pwscore`; `grep -E '^(minlen\|minclass\|dictcheck)' /etc/security/pwquality.conf` | rejected (< 15 chars); `15`, `4`, `1` |

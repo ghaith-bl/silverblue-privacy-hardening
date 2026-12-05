@@ -260,9 +260,7 @@ else. Root stays locked.
 
 ## Planned
 
-- 0.2.1: browsevm checks the browser version it got; homelock sets its immutable flags
-  through a walk that follows no link (now: chattr on paths, a short race inside chattr);
-  sectop's whois unit gets an address deny list (needs a host test of the DNS path)
+- 0.2.1: browsevm checks the browser version it got
 - 0.2.2: every section tested end to end in a VM, the live-network ones too
 - after a VM test: an exec allowlist for the daily user (fapolicyd, or an SELinux confined
   user); Tor Browser in browsevm; a signed unified kernel image once Fedora's sealed images

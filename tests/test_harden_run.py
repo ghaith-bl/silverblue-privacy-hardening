@@ -223,8 +223,9 @@ class Run(unittest.TestCase):
 
 class HomeLock(Run):
     """homelock section (step 8b2): unused start places made + immutable, the watch's
-    read access by ACL as the user. chattr / lsattr / setfacl / getfacl / runuser are
-    stand-ins (flags and ACL entries in two files): nothing real is locked here."""
+    read access by ACL as the user. home_flag / setfacl / getfacl / runuser are
+    stand-ins (flags and ACL entries in two files): nothing real is locked here. The real
+    home_flag (fd walk, ioctl): class HomeFlag."""
 
     FAKES = r'''
         W=$(id -un)                          # the watch user: any existing name works
@@ -232,10 +233,17 @@ class HomeLock(Run):
         FL="$D/flags" ACLS="$D/acls"; touch "$FL" "$ACLS"
         user_home() { echo "$D/home"; }
         runuser() { [[ $1 == -u ]] || return 9; shift 2; [[ $1 == -- ]] && shift; "$@"; }
-        lsattr() { local p=${@: -1}; if grep -qxF -- "$p" "$FL"; then echo "----i---- $p"; else echo "--------- $p"; fi; }
-        chattr() { local op=$1 p=${@: -1}; [[ -L $p ]] && return 1
-                   grep -vxF -- "$p" "$FL" > "$FL.t" || true; mv "$FL.t" "$FL"
-                   [[ $op == +i ]] && echo "$p" >> "$FL"; return 0; }
+        home_flag() { local op=$1 p=$HOME_HL${3:+/$3} q=$HOME_HL part; local -a parts
+                      IFS=/ read -ra parts <<< "$3"
+                      for part in "${parts[@]}"; do q=$q/$part
+                        if [[ -L $q ]]; then echo "home_flag: $p: a link" >&2; return 1; fi; done
+                      case $op in
+                        get) if grep -qxF -- "$p" "$FL"; then echo i; else echo -; fi ;;
+                        set) if grep -qxF -- "$p" "$FL"; then echo same
+                             else echo "$p" >> "$FL"; echo changed; fi ;;
+                        clear) grep -vxF -- "$p" "$FL" > "$FL.t" || true; mv "$FL.t" "$FL"
+                               echo changed ;;
+                      esac; }
         setfacl() { local spec=$2 p=${@: -1}; grep -qxF -- "$p" "$FL" && return 1
                     printf '%s\t%s\n' "$p" "${spec##*:}" >> "$ACLS"; }
         getfacl() { local p=${@: -1}; echo "user::rwx"
@@ -315,6 +323,73 @@ class HomeLock(Run):
         self.assertEqual(rc, 0, out)
         self.assertIn("accounts section's lock", out)
         self.assertEqual(read(os.path.join(self.d, 'flags')), '')
+
+
+def home_flag_py():
+    """The python text between <<'PY' and PY in home_flag (run as it is)."""
+    text = read(SCRIPT)
+    start = text.index("home_flag() {")
+    body = text[text.index("<<'PY'\n", start) + 7:]
+    return body[:body.index("\nPY\n")]
+
+
+class HomeFlag(unittest.TestCase):
+    """home_flag: from the home down, one fd per part without following a link; a link,
+    another owner, '..' or a FIFO anywhere = refused before any flag is touched
+    (audit 2026-12-05: root locking by path could be sent anywhere by a swapped link)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.h = self.dir.name
+        os.makedirs(os.path.join(self.h, '.config/autostart'))
+        write(os.path.join(self.h, '.bashrc'), 'x\n')
+        os.makedirs(os.path.join(self.h, 'elsewhere'))
+        os.symlink(os.path.join(self.h, 'elsewhere'), os.path.join(self.h, 'dirlink'))
+        os.symlink('/etc/passwd', os.path.join(self.h, 'filelink'))
+        os.mkfifo(os.path.join(self.h, 'fifo'))
+        self.py = home_flag_py()
+
+    def tearDown(self):
+        for rel in ('.bashrc', '.config/autostart'):
+            self.flag('clear', rel)                       # a test that set it: undo
+        self.dir.cleanup()
+
+    def flag(self, op, rel, uid=None):
+        r = subprocess.run(['python3', '-I', '-', op, str(os.getuid() if uid is None else uid),
+                            self.h, rel], input=self.py, capture_output=True, text=True,
+                           timeout=30)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    def test_refused(self):
+        for rel, why in (('filelink', 'a link'),
+                         ('dirlink/x', "not the user's folder"),
+                         ('dirlink', 'a link'),
+                         ('.config/../.bashrc', "'..'"),
+                         ('fifo', 'not a file or folder'),
+                         ('missing', 'No such file')):
+            with self.subTest(rel=rel):
+                rc, out, err = self.flag('set', rel)
+                self.assertEqual((rc, out), (1, ''), err)
+                self.assertIn(why, err)
+        rc, _, err = self.flag('set', '.bashrc', uid=os.getuid() + 1)   # not the user's
+        self.assertEqual(rc, 1)
+        self.assertIn("not the user's folder", err)
+
+    def test_get_set_clear(self):
+        rc, out, err = self.flag('get', '.bashrc')
+        if rc == 2:
+            self.skipTest(f'no file flags here: {err}')
+        self.assertEqual((rc, out), (0, '-'))
+        rc, out, err = self.flag('set', '.bashrc')
+        if rc == 2:
+            self.skipTest(f'immutable needs CAP_LINUX_IMMUTABLE (root): {err}')
+        self.assertEqual((rc, out), (0, 'changed'))
+        self.assertEqual(self.flag('get', '.bashrc')[:2], (0, 'i'))
+        self.assertEqual(self.flag('set', '.bashrc')[:2], (0, 'same'))
+        self.assertEqual(self.flag('set', '.config/autostart')[:2], (0, 'changed'))
+        self.assertEqual(self.flag('clear', '.config/autostart')[:2], (0, 'changed'))
+        self.assertEqual(self.flag('clear', '.bashrc')[:2], (0, 'changed'))
+        self.assertEqual(self.flag('get', '')[:2], (0, '-'))             # the home itself
 
 
 class MicJournald(unittest.TestCase):
@@ -510,6 +585,66 @@ class SysctlApply(unittest.TestCase):
     def test_refused_while_scope_not_3_is_a_failure(self):
         out = self.run_apply(1, 3, [self.YAMA])
         self.assertIn('RC=1', out)
+
+
+class SysctlVerify(unittest.TestCase):
+    """sysctl_verify: every key of the file live as written, else the section stops (named
+    key, wanted vs live). sysctl -n is faked from a table."""
+    CONF = ('# ---- Kernel ----\nkernel.kptr_restrict = 2\n'
+            'kernel.yama.ptrace_scope = {scope}\n\n# comment\n'
+            'net.ipv4.conf.all.rp_filter = 2\n')
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.d = self.dir.name
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def verify(self, live, scope=3):
+        conf = os.path.join(self.d, '90-hardening.conf')
+        write(conf, self.CONF.format(scope=scope))
+        table = ''.join(f'{k}) echo "{v}" ;; ' for k, v in live.items())
+        code = (f'source "$1"\n'
+                f'sysctl() {{ [[ $1 == -n && $2 == -- ]] || return 9; case $3 in {table}'
+                f'*) echo "sysctl: cannot stat /proc/sys/$3" >&2; return 255 ;; esac; }}\n'
+                f'sysctl_verify "{conf}"; echo RC=$?')
+        r = subprocess.run(['bash', '-c', code, 'test', SCRIPT], capture_output=True,
+                           text=True, timeout=60,
+                           env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': self.d})
+        return r.returncode, ANSI.sub('', r.stdout + r.stderr)
+
+    GOOD = {'kernel.kptr_restrict': '2', 'kernel.yama.ptrace_scope': '3',
+            'net.ipv4.conf.all.rp_filter': '2'}
+
+    def test_all_live(self):
+        rc, out = self.verify(self.GOOD)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('all 3 keys live as', out)
+
+    def test_differs_or_missing_stops(self):
+        live = {**self.GOOD, 'net.ipv4.conf.all.rp_filter': '1'}
+        del live['kernel.kptr_restrict']
+        rc, out = self.verify(live)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn('RC=', out)                                  # died
+        self.assertIn('sysctl net.ipv4.conf.all.rp_filter: want 2, live 1', out)
+        self.assertIn('sysctl kernel.kptr_restrict: not in this kernel (want 2)', out)
+        self.assertIn('sysctl: 2 of 3 keys not as', out)
+
+    def test_scope_3_until_reboot_is_a_warning(self):
+        rc, out = self.verify(self.GOOD, scope=2)                     # wants 2, live 3
+        self.assertEqual(rc, 0, out)
+        self.assertIn('live 3 (one-way until reboot), 2 after the next boot', out)
+        rc, out = self.verify({**self.GOOD, 'kernel.yama.ptrace_scope': '1'})
+        self.assertEqual(rc, 1, out)                                  # weaker: a failure
+        self.assertIn('want 3, live 1', out)
+
+    def test_tabs_in_a_live_value(self):
+        conf = {'kernel.kptr_restrict': '2', 'kernel.yama.ptrace_scope': '3',
+                'net.ipv4.conf.all.rp_filter': '2\t'}
+        rc, out = self.verify(conf)
+        self.assertEqual(rc, 0, out)
 
 
 if __name__ == '__main__':

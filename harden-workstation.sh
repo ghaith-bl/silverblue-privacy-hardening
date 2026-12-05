@@ -391,7 +391,35 @@ net.ipv6.conf.default.accept_source_route = 0
 net.ipv6.conf.all.forwarding = 0
 net.ipv6.conf.default.forwarding = 0
 EOF
-  if sysctl_apply; then log "sysctl applied"; else warn "some sysctl keys failed - run: sudo sysctl --system"; fi
+  if sysctl_apply; then log "sysctl applied"; else warn "sysctl --system reported errors (above): every key checked now"; fi
+  sysctl_verify /etc/sysctl.d/90-hardening.conf
+}
+
+# sysctl_verify <file>: every "key = value" of the file is the live value now
+# (sysctl -n). A key that differs or is missing stops the section, named with wanted vs
+# live (before 2026-12-05 a failed key was a warning and the section counted as done; a
+# later file in sysctl.d or a kernel without the key went unseen). ptrace_scope live 3
+# while the file wants less: stricter now, one-way until reboot: a warning, not a failure.
+sysctl_verify() {
+  local file=$1 line key want live n=0 bad=0
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
+    key=${BASH_REMATCH[1]} want=${BASH_REMATCH[2]}
+    n=$((n + 1))
+    if ! live=$(sysctl -n -- "$key" 2>/dev/null); then
+      warn "sysctl $key: not in this kernel (want $want)"; bad=$((bad + 1)); continue
+    fi
+    live=$(printf '%s' "$live" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    want=$(printf '%s' "$want" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    if [[ $live == "$want" ]]; then continue; fi
+    if [[ $key == kernel.yama.ptrace_scope && $live == 3 ]]; then
+      warn "sysctl $key: live 3 (one-way until reboot), $want after the next boot"
+      continue
+    fi
+    warn "sysctl $key: want $want, live $live"; bad=$((bad + 1))
+  done < "$file"
+  (( bad == 0 )) || die "sysctl: $bad of $n keys not as $file says (above): section failed"
+  log "sysctl: all $n keys live as $file says"
 }
 
 # sysctl_apply: sysctl --system. Scope 3 is one-way: the kernel refuses any later write of
@@ -2430,25 +2458,94 @@ acl_has() {
   esac
 }
 
-# acl_give <user> <path> <perm>: as the user; an immutable path is unlocked for it and
-# locked again (the lock step after it counts its own change)
-acl_give() {
-  local u=$1 f=$2 perm=$3 relock=0
-  acl_has "$u" "$f" "$perm" && return 0
-  if immutable "$f"; then chattr -i -- "$f"; relock=1; fi
-  runuser -u "$u" -- setfacl -m "u:$HOME_WATCHER:${perm//-/}" -- "$f" ||
-    warn "setfacl $f failed"
-  if (( relock )); then chattr +i -- "$f"; fi
-  if [[ $f == "$HOME_HL" ]]; then changed "acl $HOME_WATCHER $perm (home)"
-  else changed "acl $HOME_WATCHER $perm ${f#"$HOME_HL"/}"; fi
+# home_flag <get|set|clear> <user> <rel>: the immutable flag of $HOME_HL/<rel> (rel "" =
+# the home). The user can swap any part for a link at any time, and root acting by path
+# would lock / unlock what the link points to (audit 2026-12-05: check, then act). So:
+# one fd per part, from the home down, each opened without following a link
+# (O_PATH | O_NOFOLLOW) and checked (the user's folder on the way; at the end the user's
+# file or folder, no link); the flag through that fd (ioctl FS_IOC_GETFLAGS / SETFLAGS on
+# /proc/self/fd/N, the same inode whatever the path says by then). get prints i or -,
+# set / clear print changed or same. Exit 1 = refused (said why), 2 = flag not read / set.
+home_flag() {
+  python3 -I - "$1" "$(id -u -- "$2")" "$HOME_HL" "$3" <<'PY'
+import array, fcntl, os, stat, sys
+op, uid, home, rel = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+GETFLAGS, SETFLAGS, IMMUTABLE = 0x80086601, 0x40086602, 0x10    # linux/fs.h, 64-bit
+where = os.path.join(home, rel) if rel else home
+
+
+def refuse(why, code=1):
+    print(f"home_flag: {where}: {why}", file=sys.stderr)
+    sys.exit(code)
+
+
+if op not in ("get", "set", "clear"):
+    refuse(f"unknown op {op}", 2)
+try:
+    fd = os.open(home, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    for part in rel.split("/") if rel else []:
+        st = os.fstat(fd)
+        if part in ("", ".", ".."):
+            refuse("empty, '.' or '..' part")
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            refuse("a part on the way is not the user's folder")
+        fd = os.open(part, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    st = os.fstat(fd)
+except OSError as e:
+    refuse(e.strerror)
+if stat.S_ISLNK(st.st_mode):
+    refuse("a link")
+if st.st_uid != uid:
+    refuse(f"owner uid {st.st_uid}, not the user's")
+if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+    refuse("not a file or folder")
+try:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+    if stat.S_ISDIR(st.st_mode):
+        flags |= os.O_DIRECTORY
+    rfd = os.open(f"/proc/self/fd/{fd}", flags)
+    buf = array.array("i", [0])
+    fcntl.ioctl(rfd, GETFLAGS, buf, True)
+    if op == "get":
+        print("i" if buf[0] & IMMUTABLE else "-")
+        sys.exit(0)
+    new = buf[0] | IMMUTABLE if op == "set" else buf[0] & ~IMMUTABLE
+    if new == buf[0]:
+        print("same")
+        sys.exit(0)
+    buf[0] = new
+    fcntl.ioctl(rfd, SETFLAGS, buf)
+    print("changed")
+except OSError as e:
+    refuse(f"flag: {e.strerror}", 2)
+PY
 }
 
-# lock <path>: chattr +i unless it is (no link)
-lock() {
-  [[ ! -L $1 ]] || return 0
-  immutable "$1" && return 0
-  if chattr +i -- "$1"; then changed "chattr +i ${1#"$HOME_HL"/}"
-  else warn "chattr +i $1 failed"; fi
+# hl_locked <user> <rel>: immutable (home_flag get)
+hl_locked() { [[ $(home_flag get "$1" "$2" 2>/dev/null) == i ]]; }
+
+# hl_lock <user> <rel>: immutable unless it is (home_flag set; refused: said, left)
+hl_lock() {
+  local out
+  if ! out=$(home_flag set "$1" "$2"); then warn "${2:-home}: not locked (above)"; return 0; fi
+  if [[ $out == changed ]]; then changed "chattr +i $2"; fi
+  return 0
+}
+
+# acl_give <user> <rel> <perm>: as the user; an immutable one is unlocked for it and
+# locked again through home_flag (the lock step after it counts its own change)
+acl_give() {
+  local u=$1 rel=$2 perm=$3 f=$HOME_HL${2:+/$2} relock=0
+  acl_has "$u" "$f" "$perm" && return 0
+  if hl_locked "$u" "$rel"; then
+    if ! home_flag clear "$u" "$rel" >/dev/null; then warn "$f: not unlocked (above): no ACL"; return 0; fi
+    relock=1
+  fi
+  runuser -u "$u" -- setfacl -m "u:$HOME_WATCHER:${perm//-/}" -- "$f" ||
+    warn "setfacl $f failed"
+  if (( relock )) && ! home_flag set "$u" "$rel" >/dev/null; then warn "$f: not locked again (above)"; fi
+  if [[ -z $rel ]]; then changed "acl $HOME_WATCHER $perm (home)"
+  else changed "acl $HOME_WATCHER $perm $rel"; fi
 }
 
 sec_homelock() {
@@ -2494,18 +2591,18 @@ sec_homelock() {
       d=$(dirname "$e")
       while [[ $d != . ]]; do ways[$d]=1; d=$(dirname "$d"); done
     done
-    acl_give "$u" "$HOME_HL" x
+    acl_give "$u" "" x
     for rel in $(printf '%s\n' "${!ways[@]}" | sort); do
       f=$HOME_HL/$rel
       [[ -d $f && ! -L $f ]] && home_chain "$HOME_HL" "$rel" "$u" || continue
-      acl_give "$u" "$f" x
+      acl_give "$u" "$rel" x
     done
     for e in "${HOME_LOCK_DIRS[@]/%/:3}" "${HOME_WATCH_DIRS[@]}"; do
       rel=${e%%:*} depth=${e##*:}
       f=$HOME_HL/$rel
       [[ -d $f && ! -L $f ]] && home_chain "$HOME_HL" "$rel" "$u" || continue
       while IFS= read -r -d '' p; do
-        acl_give "$u" "$p" r-x
+        acl_give "$u" "${p#"$HOME_HL"/}" r-x
       done < <(runuser -u "$u" -- find "$f" -maxdepth "$((depth - 1))" -type d -print0)
     done
   fi
@@ -2515,13 +2612,15 @@ sec_homelock() {
   for rel in "${HOME_LOCK_DIRS[@]}"; do
     f=$HOME_HL/$rel
     [[ -d $f && ! -L $f ]] && home_chain "$HOME_HL" "$rel" "$u" || continue
-    while IFS= read -r -d '' p; do lock "$p"; done < <(find "$f" -mindepth 1 \( -type f -o -type d \) -print0)
-    lock "$f"; n_l=$((n_l + 1))
+    while IFS= read -r -d '' p; do
+      hl_lock "$u" "${p#"$HOME_HL"/}"
+    done < <(find "$f" -mindepth 1 \( -type f -o -type d \) -print0)
+    hl_lock "$u" "$rel"; n_l=$((n_l + 1))
   done
   for rel in "${HOME_LOCK_FILES[@]}"; do
     f=$HOME_HL/$rel
     [[ -f $f && ! -L $f ]] && home_chain "$HOME_HL" "$rel" "$u" || continue
-    lock "$f"; n_l=$((n_l + 1))
+    hl_lock "$u" "$rel"; n_l=$((n_l + 1))
   done
   for e in "${HOME_WATCH_DIRS[@]}"; do [[ -d $HOME_HL/${e%%:*} ]] && n_w=$((n_w + 1)); done
   log "home of $u: $n_l start places immutable (change one: sudo chattr -i <path>, then this"
