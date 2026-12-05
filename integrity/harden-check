@@ -111,7 +111,9 @@ UNIT_PROPS = ("IPAddressDeny=any", "UMask=0077",
 OUTBOX = "/tmp/from-admin"       # one way, admin -> daily user (as tools/admin-run.sh)
 ACCEPTS = STATE + "/accepts"     # the lists taken in, root only, newest KEEP_ACCEPTS kept
 KEEP_ACCEPTS = 20
-CODE_LEN = 8                     # first characters of the list's sha256 (as admin-run.sh)
+CODE_LEN = 8                     # first characters of the list's sha256: binds the list
+                                 # read to the list accepted, both made by root in this run
+                                 # (no file a user can swap in between, unlike admin-run.sh)
 CODE_TRIES = 3
 TICK = 15                        # seconds between "still running" lines of aide --update
 AIDECHECK = "aidecheck.service"

@@ -10,8 +10,13 @@
 #   the lines that need it, so each root command shows in sudo.log and sectop
 # - copies the script into the admin's private dir first, then reviews and runs
 #   only that copy: the daily user can't change it after the review
-# - confirm by typing the first 8 characters of the sha256 that came with the
-#   script (compare it on a second device, not inside the GNOME session)
+# - confirm by typing the first 28 characters (112 bits, NIST SP 800-57) of the
+#   sha256 that came with the script, read on a second device, not inside the GNOME
+#   session; spaces between groups are fine. 8 characters (32 bits) were too few: a
+#   program in the daily session could make another script with the same 8 in minutes
+#   and swap it in /tmp/to-admin (audit 2026-12-05)
+# - lines of the script are shown escaped (cat -v) and less runs in secure mode without
+#   input preprocessor: a control character cannot hide or change a line on the console
 # - output: ~/admin-inbox/<stamp>-<name>/output.txt, plus a copy the daily user
 #   can read in /tmp/from-admin/ (one way, admin -> daily; scripts print no secrets)
 # - log: ~/admin-inbox/run.log (time, name, sha256, exit code)
@@ -24,6 +29,7 @@ INBOX=/tmp/to-admin
 OUTBOX=/tmp/from-admin
 STORE=$HOME/admin-inbox
 MAX_BYTES=262144
+CODE_LEN=28
 
 die() { printf 'admin-run: %s\n' "$*" >&2; exit 2; }
 
@@ -57,17 +63,21 @@ sha=$(sha256sum "$copy" | cut -d' ' -f1)
 printf '\n%s\n  from:    %s (owner %s)\n  size:    %s bytes, %s lines\n  sha256:  %s\n\n' \
   "$name" "$src" "$(stat -c %U "$src" 2>/dev/null || echo '?')" "$size" \
   "$(wc -l < "$copy")" "$sha"
-bash -n "$copy" || die "syntax error: not run (copy kept: $copy)"
+if ! err=$(bash -n "$copy" 2>&1); then
+  printf '%s\n' "$err" | LC_ALL=C cat -v
+  die "syntax error: not run (copy kept: $copy)"
+fi
 printf 'lines with sudo:\n'
-grep -n 'sudo' "$copy" | sed 's/^/  /' || printf '  (none)\n'
+LC_ALL=C grep -n 'sudo' "$copy" | LC_ALL=C cat -v | sed 's/^/  /' || printf '  (none)\n'
 
 printf '\nenter = read the whole script (q leaves the viewer) '
 read -r _
-less -- "$copy"
+LESS='' LESSSECURE=1 LESSOPEN='' LESSCLOSE='' less -- "$copy"
 
-printf '\nrun it? type the first 8 characters of the sha256 (anything else = no): '
+printf '\nrun it? type the first %s characters of the sha256 (anything else = no): ' "$CODE_LEN"
 read -r answer
-if [[ $answer != "${sha:0:8}" ]]; then
+answer=${answer//[[:space:]]/}
+if [[ ${answer,,} != "${sha:0:CODE_LEN}" ]]; then
   printf 'not run. copy kept: %s\n' "$copy"
   printf '%s  %s  %s  not run\n' "$(date -Is)" "$name" "$sha" >> "$STORE/run.log"
   exit 1
