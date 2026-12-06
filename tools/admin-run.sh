@@ -10,11 +10,14 @@
 #   the lines that need it, so each root command shows in sudo.log and sectop
 # - copies the script into the admin's private dir first, then reviews and runs
 #   only that copy: the daily user can't change it after the review
-# - confirm by typing the first 28 characters (112 bits, NIST SP 800-57) of the
-#   sha256 that came with the script, read on a second device, not inside the GNOME
-#   session; spaces between groups are fine. 8 characters (32 bits) were too few: a
-#   program in the daily session could make another script with the same 8 in minutes
-#   and swap it in /tmp/to-admin (audit 2026-12-05)
+# - confirm by typing the first 16 characters (64 bits) of the sha256 that came with
+#   the script, read on a second device, not inside the GNOME session; spaces between
+#   groups of 4 are fine. Why 16: a program in the daily session that wants to swap the
+#   waiting script in /tmp/to-admin must make another script with the same first
+#   characters. 8 (32 bits) = minutes on one core (audit 2026-12-05). 16 (64 bits) =
+#   about 2^63 tries, years of a large GPU farm, for a file that waits minutes; the
+#   less review comes first anyway. 28 (112 bits, NIST SP 800-57) was too much to type
+#   on the text console, which has no paste
 # - lines of the script are shown escaped (cat -v) and less runs in secure mode without
 #   input preprocessor: a control character cannot hide or change a line on the console
 # - output: ~/admin-inbox/<stamp>-<name>/output.txt, plus a copy the daily user
@@ -29,7 +32,7 @@ INBOX=/tmp/to-admin
 OUTBOX=/tmp/from-admin
 STORE=$HOME/admin-inbox
 MAX_BYTES=262144
-CODE_LEN=28
+CODE_LEN=16
 
 die() { printf 'admin-run: %s\n' "$*" >&2; exit 2; }
 
