@@ -1,7 +1,7 @@
 #
 # tests for the audit rule text of harden-workstation.sh (stdlib + bash, no root): the
-# rules are written in the text scap-security-guide's checks match (review 2026-11-17,
-# C-2), path rules once per arch, and the two places that stay in another form on
+# rules are written in the text scap-security-guide's checks match (review 2026-11-17),
+# path rules once per arch, and the two places that stay in another form on
 # purpose (docs/deviations.md, scanner false positives) stay that way.
 #
 #   python3 -I -B -m unittest discover -s tests -v

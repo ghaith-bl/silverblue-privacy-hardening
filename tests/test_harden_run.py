@@ -135,7 +135,7 @@ class Run(unittest.TestCase):
         self.assertEqual(calls, ['augenrules --check'])
 
     def test_failed_command_in_substitution_stops_with_place(self):
-        # the H3 case: a missing command inside $(...) with 2>/dev/null used to end the
+        # a missing command inside $(...) with 2>/dev/null used to end the
         # run without a word
         rc, out = self.bash('''
             sec_sysctl()  { log first; }
@@ -222,7 +222,7 @@ class Run(unittest.TestCase):
 
 
 class HomeLock(Run):
-    """homelock section (step 8b2): unused start places made + immutable, the watch's
+    """homelock section: unused start places made + immutable, the watch's
     read access by ACL as the user. home_flag / setfacl / getfacl / runuser are
     stand-ins (flags and ACL entries in two files): nothing real is locked here. The real
     home_flag (fd walk, ioctl): class HomeFlag."""

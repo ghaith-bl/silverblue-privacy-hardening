@@ -17,7 +17,7 @@
 # repositories, added in the kickstart's %post the way each documents it (repo file,
 # signature checked by dnf). Mullvad Browser is left as shipped (one look for everybody
 # who uses it) except its security level; Brave gets managed policies.
-# The base image is never booted for browsing: the VM (step 3) runs on a throwaway
+# The base image is never booted for browsing: the VM runs on a throwaway
 # overlay.
 # --iso: installer (kernel, initrd, stage2) from a local Fedora Everything netinst ISO
 # (needs xorriso), packages still from the mirrors. Without it: all from the network tree.

@@ -1,4 +1,4 @@
-"""tools/lan-scan.py (steps 11b2b-1, 11b2b-2): refusals, ids, consent list, nmap XML,
+"""tools/lan-scan.py: refusals, ids, consent list, nmap XML,
 report; port scan: port lists, nmap argv, scan window, risky services, the whole run.
 
 Addresses: made up (10.9.8.0/24, .private-info-allow) and RFC 5737; MACs: RFC 7042
@@ -122,7 +122,7 @@ class NetworkTest(unittest.TestCase):
                                 "--max-retries", "2", "-oX", "-", NET])
 
     def test_nmap_service_least_privilege(self):
-        """audit 2026-12-05 L3: nmap is never root. Its own transient service: throwaway
+        """audit 2026-12-05: nmap is never root. Its own transient service: throwaway
         user, CAP_NET_RAW + CAP_NET_ADMIN only, read-only system, IP to the subnet only,
         XML on stdout (handed-over root file), started through python (no SELinux domain
         change under NoNewPrivileges)."""

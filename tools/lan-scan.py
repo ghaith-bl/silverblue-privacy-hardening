@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -IB
 """tools/lan-scan.py - which devices are on the network this laptop is on, and which of
-their ports and services are open (steps 11b2b-1, 11b2b-2).
+their ports and services are open.
 
   sudo tools/lan-scan.py                    find the devices (ARP), compare with the last scan
   sudo tools/lan-scan.py --ports [ADDR]     + quick port / service scan of every device (or one)
@@ -14,7 +14,7 @@ Discovery: nmap's ARP ping (`nmap -sn -PR -n -e <uplink>`) on the uplink's subne
 not IP: hostfw and Mullvad's kill switch (both nftables inet tables) are not in its way,
 so nothing is opened for it.
 
-nmap never runs as root (audit 2026-12-05 L3: it parses answers of devices that may be
+nmap never runs as root (audit 2026-12-05: it parses answers of devices that may be
 hostile): every nmap run is its own transient service lan-scan-nmap-<stamp>.service
 (systemd-run --pipe --wait) with a throwaway user (DynamicUser), only CAP_NET_RAW +
 CAP_NET_ADMIN, read-only system, no home, no devices, a syscall filter, IP only to the

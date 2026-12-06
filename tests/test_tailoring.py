@@ -1,7 +1,7 @@
 #
 # tests for compliance/tailoring.xml (stdlib, no scanner): every entry has a row in
 # docs/deviations.md (reason; review line at the top of that file), every row's Tailoring
-# column matches the file, both ways (review 2026-11-17, C-1).
+# column matches the file, both ways (review 2026-11-17).
 #
 #   python3 -I -B -m unittest discover -s tests -v
 #

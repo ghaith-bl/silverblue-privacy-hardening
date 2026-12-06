@@ -11,10 +11,15 @@ The CIS Benchmark is the measure, not the target: scap-security-guide, Fedora pr
 deviation has a written reason. Why I do this, what it protects and its limits:
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
-> **This is my own laptop's config, not a product.** Tested only on the machine below.
-> Read the script and the Decisions block before you run anything: some sections lock
-> you out if they do not fit your setup (PAM, su, sudo, kernel args). No warranty
-> (GPL-3.0, sections 15-16).
+> **This is my own laptop's config, not a product and not production ready.** Tested
+> only on the machine below; no end-to-end test in a VM yet (planned: 0.2.2). Read the
+> script and the Decisions block before you run anything: some sections lock you out if
+> they do not fit your setup (PAM, su, sudo, kernel args). Strict on purpose:
+> `PTRACE_SCOPE=3`, the default, = no process may attach to another, not even root
+> (gdb, strace, crash reporters and some games' anti-cheat stop working), and it stays
+> until a reboot; `PTRACE_SCOPE=2` = only root may (Decisions). Read
+> [Known limits](#known-limits) too. No warranty (GPL-3.0, sections 15-16). Security
+> issues: [SECURITY.md](SECURITY.md).
 
 Watched live by [sectop](https://github.com/ghaith-bl/sectop): a terminal dashboard
 whose default posture checks and watch list are this repo's baseline.
@@ -251,6 +256,9 @@ else. Root stays locked.
   machine values read live, generic patterns, a local word list (never in a repo), text
   parts of binary files (image metadata, Exif); every image needs a reviewed sha256 rule
 - `tools/kargs-bench.sh before|after` - same numbers before and after a kernel arg trial
+- `tools/release-tag.sh key | selftest | sign | push` - signed release tags: the key is made
+  and kept by the admin, who signs in its own clone; the daily user only pushes the signed
+  tag after checking it ([Verify a release](#verify-a-release))
 - `sudo tools/lan-scan.py [--ports | --thorough ADDRESS]` - the devices on this network (ARP, nmap),
   new / gone since the last scan; with `--ports` their open ports and services, risky ones in
   plain words, through a short window bound to the scan (hostfw, Mullvad's LAN setting, closed
@@ -259,9 +267,47 @@ else. Root stays locked.
 - `tools/lint.sh [<sectop repo>]` - the CI's lint checks before a push (ASCII, bash -n,
   shellcheck, private info); ShellCheck from a toolbox: `tools/lint.sh --setup` once
 
+## Verify a release
+
+From v0.2.1 on, release tags are signed with an SSH key (ed25519) that only my admin
+account holds (made and used on the text console, never in the desktop session). Take
+the public key from GitHub, not only from this repository: a changed copy of the
+repository could carry a changed key.
+
+    curl -s https://api.github.com/users/ghaith-bl/ssh_signing_keys
+    # its "key" value = the key in docs/allowed_signers (from v0.2.1 on)
+
+Then, in the clone's top folder:
+
+    git fetch --tags
+    git -c gpg.ssh.allowedSignersFile=docs/allowed_signers verify-tag v0.2.1
+    git checkout v0.2.1
+
+`Good "git" signature for <...@users.noreply.github.com> with ED25519 key SHA256:...` =
+this is the tag I signed, and what you check out is the tree I released. Commits are not
+signed, the release tags are. GitHub shows the tag as Verified. How the tags are made:
+`tools/release-tag.sh` in silverblue-privacy-hardening.
+
+## Known limits
+
+- One machine: tested on my laptop only (Silverblue 44). Plain Fedora: most sections work,
+  `kargs` and `guesttools` only warn. Not tested end to end in a VM yet (0.2.2)
+- Root beats it: against an attacker with root this is detection only, best effort
+  ([THREAT_MODEL](docs/THREAT_MODEL.md), A8). Root can stop or blind the local
+  monitoring (sectop, AIDE, auditd) and change or delete the logs
+- Logs stay on this disk: no sealed journal, no log server off the host; AIDE's database
+  is on the same disk
+- A flood of audit records (for example many setuid runs in a loop) can fill the
+  kernel's audit backlog (`audit_backlog_limit=8192`): records past it are lost. Not
+  silent: the kernel's `audit_lost` / `backlog limit exceeded` lines show in sectop's
+  kernel box
+- browsevm: isolation, not anonymity (same VPN exit as the host unless the Mullvad
+  extension's proxy is used); 4 GiB RAM while it runs; each rebuild downloads about
+  2.5 GB through the tunnel
+- The OpenSCAP profile is still a DRAFT in scap-security-guide
+
 ## Planned
 
-- 0.2.1: browsevm checks the browser version it got
 - 0.2.2: every section tested end to end in a VM, the live-network ones too
 - after a VM test: an exec allowlist for the daily user (fapolicyd, or an SELinux confined
   user); Tor Browser in browsevm; a signed unified kernel image once Fedora's sealed images

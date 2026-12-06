@@ -82,7 +82,7 @@ hardening() {
 }
 
 sectop() {
-  ascii core tests docs modules README.md bin deploy install.sh
+  ascii core tests docs modules README.md SECURITY.md bin deploy install.sh
   if bash -n install.sh; then pass "bash -n"; else bad "bash -n"; fi
   if ! have_sc; then sc
   elif sc -S warning install.sh; then pass shellcheck

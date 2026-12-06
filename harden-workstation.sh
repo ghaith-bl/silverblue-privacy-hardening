@@ -473,7 +473,7 @@ Compress=yes
 ForwardToSyslog=no
 MaxRetentionSec=1month
 EOF
-  # One place per setting (review 2026-11-17, C-4): the drop-in above. The copy of
+  # One place per setting (review 2026-11-17): the drop-in above. The copy of
   # ForwardToSyslog this script wrote into the main file for the scanner (it reads only
   # /etc/systemd/journald.conf) goes; the scanner's fail is a false positive
   # (docs/deviations.md). Fedora 44 has no main file in /etc (defaults in /usr/lib).
@@ -589,7 +589,7 @@ EOF
 EOF
 
   if grep -qs 'system-db:gdm' /etc/dconf/profile/gdm /usr/share/dconf/profile/gdm; then
-    # login screen: password only (review A-4). Switchable authentication (GDM 50: passkey
+    # login screen: password only. Switchable authentication (GDM 50: passkey
     # and web login ride on it, own keys; GDM 51 dropped those two) and smartcard off,
     # fingerprint too with FINGERPRINT=disable. Their PAM services (gdm-switchable-auth,
     # gdm-smartcard, gdm-fingerprint) use authselect stubs that refuse every user; the
@@ -607,7 +607,7 @@ EOF
   else
     warn "gdm dconf profile not found - login user list and GDM login methods left as they are"
   fi
-  # One place per setting (review 2026-11-17, C-4): disable-user-list stays in db "gdm"
+  # One place per setting (review 2026-11-17): disable-user-list stays in db "gdm"
   # above. The copy in db "distro" (scap-security-guide checks only there) goes; the
   # scanner's fail is a false positive (docs/deviations.md)
   for f in /etc/dconf/db/distro.d/90-cis-hardening /etc/dconf/db/distro.d/locks/90-cis-hardening; do
@@ -759,7 +759,7 @@ sec_su() {
   fi
 }
 
-## Admin home (review A-3, not CIS). A script handed to the admin runs as the admin: it
+## Admin home (not CIS). A script handed to the admin runs as the admin: it
 ## could put an alias, a function or a PATH entry for sudo into a file the admin's shell
 ## reads, and catch the password at the next sudo. Here:
 ## - shell start files = accounts/admin.* (fixed PATH, no ~/.bashrc.d, readline includes
@@ -1218,7 +1218,7 @@ sec_auditd() {
   if auditctl --signal reload >/dev/null 2>&1; then log "auditd configuration reloaded"; else warn "reload auditd manually or reboot"; fi
 }
 
-# Audit rule text in the form scap-security-guide's checks match (review 2026-11-17, C-2;
+# Audit rule text in the form scap-security-guide's checks match (review 2026-11-17;
 # checked against scap-security-guide 0.1.82): the same rules as before in another text.
 # - path rules once per arch (b32 + b64): a path rule without arch matched both, so the
 #   events stay the same, `auditctl -l` lists two lines where it had one
@@ -1326,7 +1326,7 @@ EOF
 
 # rules_privileged [dir]: content of 55-privileged.rules, one rule per arch for every
 # setuid / setgid file under <dir> (default /usr, one file system; tests pass a temp dir).
-# The same code as at boot (audit/audit-privileged-sync, review 2026-11-17 L-1).
+# The same code as at boot (audit/audit-privileged-sync, review 2026-11-17).
 # shellcheck disable=SC2120
 rules_privileged() {
   "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/audit/audit-privileged-sync" --print "${1:-/usr}"
@@ -1838,10 +1838,10 @@ fw_policy() {
 }
 
 ## Not CIS, NIST SP 800-53 SC-44 (detonation chamber) / SC-39 / CIS Controls v8.1 Control 9:
-## random links in a throwaway VM (docs/browsevm.md). Step 1 = its network only: libvirt
+## random links in a throwaway VM (docs/browsevm.md). This section = its network only: libvirt
 ## NAT network "browse" on BROWSEVM_BRIDGE, firewalld zone "browsevm" + policies (DHCP + DNS
 ## to the host, nothing else), hostfw if_vm_iso (tunnel only, never a lab VM or the LAN), kvmlan
-## marks (lease with Allow LAN off). Not autostarted: the VM unit starts it (step 3).
+## marks (lease with Allow LAN off). Not autostarted: the VM unit starts it.
 sec_browsevm() {
   local zone=browsevm net=browse xml=/etc/browsevm/network.xml want have rule
   if ! command -v virsh >/dev/null || ! command -v firewall-cmd >/dev/null; then
@@ -2406,7 +2406,7 @@ sec_kargs() {
   log "new args work from the next boot; boot or unlock fails: previous entry in GRUB (Esc / Shift)"
 }
 
-## Not CIS (step 8b2, 2026-11-23, asked by me; MITRE ATT&CK T1547.013 XDG autostart,
+## Not CIS (2026-11-23, asked by me; MITRE ATT&CK T1547.013 XDG autostart,
 ## T1543.002 systemd service, T1546.004 shell config): the daily user's start places, the
 ## places in a home a program can set itself to run again from.
 ## - Unused ones (HOME_LOCK_*): made (empty folder, empty file, .inputrc that includes

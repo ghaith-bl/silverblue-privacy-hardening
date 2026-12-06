@@ -155,7 +155,7 @@ main() {
   else
     out FAIL "gdm list" "admin shown | want: SystemAccount=true"
   fi
-  # every GDM PAM service (review A-4): refuses the admin, refuses everyone, or is unused
+  # every GDM PAM service: refuses the admin, refuses everyone, or is unused
   for f in /etc/pam.d/gdm-*; do
     [[ -f $f ]] || continue
     s=${f##*/}
@@ -197,7 +197,7 @@ main() {
     expect "home $u" "$mode" "700 $u"
   done
 
-  # --- admin home (review A-3): shell start files = accounts/admin.* of this repo, owner
+  # --- admin home: shell start files = accounts/admin.* of this repo, owner
   # the admin, 640, immutable; files read at shell start absent; top of the home and its
   # config dirs immutable (nothing new there); no known place that runs code inside them
   ha=$(getent passwd "$ADMIN" | cut -d: -f6)
