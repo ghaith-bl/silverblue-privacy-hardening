@@ -66,6 +66,7 @@ sudo rm /etc/polkit-1/rules.d/60-browsevm.rules /usr/local/sbin/browsevm-ctl /us
 sudo rm /usr/local/share/applications/browsevm{,-brave}.desktop && sudo systemctl daemon-reload
 sudo rm -r /usr/local/lib/browsevm /var/lib/browsevm   # root copy for the timer, base.info
 sudo rmdir /var/lib/libvirt/browsevm-run          # tmpfs mount point (unmounted at stop)
+sudo rm -f /var/lib/libvirt/images/browsevm-base.new.qcow2 /var/lib/libvirt/images/browsevm-base.qcow2.old
 sudo rm /var/lib/libvirt/images/browsevm-base.qcow2 /var/lib/libvirt/images/Fedora-Everything-netinst-x86_64-45-*.iso
 sudo virsh net-destroy browse; sudo virsh net-undefine browse && sudo rm -r /etc/browsevm   # browsevm network
 sudo firewall-cmd --permanent --delete-policy=browsevm-nat-out

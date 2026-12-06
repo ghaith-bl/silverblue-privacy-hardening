@@ -34,7 +34,7 @@ beta (2026-11-18).
   read-only for the VM (SELinux label, below)
 - updates: a new base built from the kept ISO (`update`, about 10 min, both browsers and
   Fedora at their newest): `browsevm-update.timer` checks daily, rebuilds when the base
-  is 7 days old (below)
+  is 7 days old or a repository has a newer browser (below)
 - 4 GiB RAM, 2 vCPU, base disk ~12 GiB
 - removed: spice-vdagent / spicevmc channel (clipboard), virtiofs / 9p, USB redirection,
   smartcard, GL. Sound: ich9 + SPICE audio (the host has no capture nodes: `mic` section)
@@ -55,7 +55,7 @@ beta (2026-11-18).
 
 ## Base image (step 2, built)
 ```
-sudo browsevm/browsevm.sh build            # once; --force rebuilds (old one -> .old)
+sudo browsevm/browsevm.sh build            # once; --force rebuilds (old one -> .old, after a good build)
 BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 ```
 - machine q35 + BIOS, the same in the build and in `domain.xml`
@@ -76,7 +76,14 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 - before anything is touched: install tree reachable (6 tries, 10 s apart: a VPN that
   just reconnected), speed probe (`images/pxeboot/vmlinuz` of the tree; under
   `BROWSEVM_MIN_KBPS`, 200 KB/s, it stops), Mullvad's and Brave's rpm repositories
-  reachable. Only then the old base is moved to `.old`
+  reachable
+- the install writes `browsevm-base.new.qcow2`, never the base: the base changes in one
+  rename (same directory) only after a good build (build by hand: the base before ->
+  `.old`). Power off, shutdown, a kill or a lost network mid-build: the base stays as it
+  was; the next build (under the lock, so nothing else builds) removes the build domain
+  and the new image that were left. A failed daily run = a failed
+  `browsevm-update.service`: sectop's posture row failed-units, `journalctl -u
+  browsevm-update.service`
 - network `browse` during the install (started and stopped again if it was off):
   packages come through Mullvad like any VM traffic
 - kickstart: Fedora `@core` + cage + Xwayland + gtk3 and the other libraries a Firefox
@@ -451,8 +458,10 @@ Admin, VM off. One report run with probes, then one normal start:
 
 ## Updates
 ```
-sudo browsevm/browsevm.sh update                 # now; old base back if it fails
+sudo browsevm/browsevm.sh update                 # now; the base untouched if it fails
 sudo browsevm/browsevm.sh update --if-older 7    # only when the base is 7 days old
+sudo browsevm/browsevm.sh update --if-older 7 --if-newer   # ... or a browser is newer
+sudo browsevm/browsevm.sh newest                 # repositories' newest vs the base
 journalctl -u browsevm-update.service            # what the daily runs did
 cat /var/lib/browsevm/base.info                  # date + browser versions of the base
 ```
@@ -460,16 +469,31 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   update. `update` = `build --force` from the newest kept
   `Fedora-Everything-netinst-x86_64-<release>-*.iso` in `/var/lib/libvirt/images`
   (installer only; packages, both browsers and their keys from the network: always the
-  newest), in a subshell, then: good (rc 0, `post done`, both browser lines) = `.old`
-  deleted, `base.info` written, versions before / now printed; not good = the old base
-  back (root 0600, its label). A stale `.old` from an older failed run is deleted first
+  newest), in a subshell, then: good (rc 0, `post done`, both browser lines, neither
+  browser older than in the base before) = the new image renamed onto the base, the
+  base before deleted, `base.info` written, versions before / now printed; not good =
+  the new image deleted, the base not touched
+- older than before = not good: a repository or mirror serving an old version that is
+  still signed (a downgrade / freeze attack) would otherwise put a browser with known
+  holes back. Compared as rpm compares versions (`rpmvercmp`, `~` / `^`), without the
+  epoch (`rpm -q` in `base.info` has none; neither repository sets one)
 - `--if-older N`: the age from `base.info` (`built <epoch>`), else the file's mtime;
   younger = exit 0. VM in use = exit 0 (the next day tries again)
+- `--if-newer` (with `--if-older`): a base younger than N days is still rebuilt when a
+  repository has a newer browser. `browsevm-version.py newest` reads, for each browser,
+  what dnf reads: the repo file (the kickstart's URL), `repodata/repomd.xml`, the primary
+  list (its sha256 from `repomd.xml` checked); https only, redirects too; size limits
+  (64 MiB download, 512 MiB unpacked). About 1-3 MB a day through the tunnel. It runs as
+  nobody (`setpriv`: no capabilities, no new privileges, no groups, empty environment;
+  the program on stdin, so no file access). The answer only decides when to build: a
+  wrong "newer" costs one build, a wrong "same" waits for the 7 days; signatures are
+  checked by dnf inside the build as before. A failed check (network, metadata) warns,
+  nothing else. The browsers' updates reach the VM within a day instead of a week
 - `browsevm-update.timer`: `OnCalendar=daily`, `RandomizedDelaySec=2h`, `Persistent=true`,
   `OnBootSec=15min` -> `browsevm-update.service` (oneshot, `Nice=10`, idle I/O,
-  `TimeoutStartSec=3h`) runs `/usr/local/lib/browsevm/browsevm.sh update --if-older 7`:
-  the root-owned copy that `install` puts there (with the kickstart), never the repo in a
-  home. Enabled by `install`; off: `sudo systemctl disable --now browsevm-update.timer`
+  `TimeoutStartSec=3h`) runs `/usr/local/lib/browsevm/browsevm.sh update --if-older 7
+  --if-newer`: the root-owned copy that `install` puts there (with the kickstart and
+  `browsevm-version.py`), never the repo in a home. Enabled by `install`; off: `sudo systemctl disable --now browsevm-update.timer`
 - Mullvad settings are not touched: the build runs with DAITA / multihop on (slower; under
   `BROWSEVM_MIN_KBPS` it stops before anything is replaced and the next day tries again)
 - a new Fedora release: put its netinst ISO into `/var/lib/libvirt/images`, set

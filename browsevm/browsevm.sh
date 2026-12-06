@@ -4,8 +4,9 @@
 #
 #   sudo browsevm/browsevm.sh build [--force] [--iso <netinst.iso>]
 #                                        unattended install of the base image
-#   sudo browsevm/browsevm.sh update [--iso <netinst.iso>] [--if-older <days>]
+#   sudo browsevm/browsevm.sh update [--iso <netinst.iso>] [--if-older <days>] [--if-newer]
 #                                        new base image, the old one kept if it fails
+#   sudo browsevm/browsevm.sh newest     the repositories' newest browsers vs the base
 #   sudo DAILY_USER=<daily user> browsevm/browsevm.sh install
 #                                        domain, units, polkit rule, launchers, update timer
 #   sudo browsevm/browsevm.sh report [mullvad|brave]
@@ -27,10 +28,17 @@
 # stops (it would take many hours); BROWSEVM_MIN_KBPS=0 builds anyway.
 #
 # update: build with --force from the newest kept netinst ISO, under a lock (the VM
-# cannot start meanwhile); good = the install finished with both browsers: the old base
-# deleted, versions old -> new printed, $INFO written. Not good: the old base back.
-# --if-older N: nothing to do while the base is younger than N days. VM running: nothing
-# to do (next run). Run daily by browsevm-update.timer with --if-older 7.
+# cannot start meanwhile); good = the install finished with both browsers and neither
+# is older than in the base before (browsevm-version.py older): the old base deleted,
+# versions old -> new printed, $INFO written. Not good: the old base back.
+# --if-older N: nothing to do while the base is younger than N days, unless --if-newer
+# and a repository has a newer browser than the base (browsevm-version.py newest, two
+# small https reads of each repository's metadata through the tunnel; a failed check
+# only warns). VM running: nothing to do (next run). Run daily by browsevm-update.timer
+# with --if-older 7 --if-newer.
+# newest: that check alone, printed (0 = same, 1 = newer, 2 = check failed).
+# browsevm-version.py runs as nobody (setpriv, no capabilities, no new privileges), read
+# from stdin: it needs no file access, it only reads the network.
 #
 # install: defines the domain "browsevm" from domain.xml (disk = an overlay on the base
 # image that browsevm-ctl makes at start and deletes at stop, the base read-only for the
@@ -58,6 +66,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FEDORA="${BROWSEVM_FEDORA:-45}"
 BASE=/var/lib/libvirt/images/browsevm-base.qcow2
+NEW=/var/lib/libvirt/images/browsevm-base.new.qcow2   # a build writes here, never into $BASE
 RUNIMG=/var/lib/libvirt/browsevm-run/browsevm-run.qcow2   # the VM's disk, on a tmpfs (same paths in browsevm-ctl.sh)
 BUILD=browsevm-build
 DOM=browsevm
@@ -71,6 +80,7 @@ BRAVE_REPO=https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo   #
 BUILD_LOCK=/run/browsevm-build.lock   # held by build; browsevm-ctl / the launcher wait for it
 LIB=/usr/local/lib/browsevm           # root-owned: copy run by browsevm-update.service, viewer relay
 INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good build
+VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
 UNITS=(browsevm@mullvad.service browsevm@brave.service)
 V=(virsh -q -c qemu:///system)
@@ -85,11 +95,12 @@ die()  { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 plain() { LC_ALL=C tr -d '\r' | LC_ALL=C tr -cd '\11\12\40-\176'; }
 
 cmd_build() {
-  local force=0 iso="" url tmp log started_net=0 state c probe kbps host
+  local force=0 keep=0 iso="" url tmp log started_net=0 state c probe kbps host
   local location label vi rc t0 size last extra
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --force) force=1 ;;
+      --keep-new) keep=1 ;;          # update: it checks the new image, then swaps it in
       --iso)   iso=${2:-}; shift ;;
       *)       die "unknown option: $1" ;;
     esac
@@ -108,12 +119,17 @@ cmd_build() {
     label=$(blkid -o value -s LABEL "$iso" 2>/dev/null || true)
     [[ $label =~ ^[A-Za-z0-9._-]{1,32}$ ]] || die "--iso: no usable volume label in $iso ('$label')"
   fi
-  if "${V[@]}" dominfo "$BUILD" >/dev/null 2>&1; then
-    die "a $BUILD domain exists (old run?): sudo virsh destroy $BUILD; sudo virsh undefine $BUILD"
-  fi
-  if [[ -e $BASE ]] && ((!force)); then die "$BASE exists (--force moves it to $BASE.old)"; fi
+  if [[ -e $BASE ]] && ((!force)); then die "$BASE exists (--force rebuilds, the old one -> $BASE.old)"; fi
   exec 8>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"
   flock -n 8 || die "another build / update runs"
+  # we hold the lock, so no build runs: a build domain or a new image still there is what
+  # an interrupted build left (power off, shutdown, kill). $BASE was never touched by it
+  if "${V[@]}" dominfo "$BUILD" >/dev/null 2>&1; then
+    "${V[@]}" destroy "$BUILD" >/dev/null 2>&1 || true
+    "${V[@]}" undefine "$BUILD" >/dev/null 2>&1 || die "an old $BUILD domain cannot be removed: sudo virsh undefine $BUILD"
+    warn "removed the $BUILD domain an interrupted build left (the base was not touched)"
+  fi
+  if [[ -e $NEW ]]; then rm -f "$NEW"; warn "removed $NEW of an interrupted build"; fi
   if vm_active; then
     die "the VM is running: close its window (or: sudo systemctl stop ${UNITS[*]})"
   fi
@@ -161,11 +177,6 @@ cmd_build() {
   if grep '@[A-Z_0-9]*@' "$tmp/browsevm.ks" >/dev/null; then die "browsevm.ks: a field was not filled"; fi
   ok "kickstart written"
 
-  if [[ -e $BASE ]]; then
-    mv -f "$BASE" "$BASE.old"
-    warn "old base moved to $BASE.old"
-  fi
-
   if [[ $("${V[@]}" net-info "$NET" | sed -n 's/^Active: *//p') != yes ]]; then
     "${V[@]}" net-start "$NET" >/dev/null && started_net=1 && ok "network $NET started for the install"
   fi
@@ -185,7 +196,7 @@ cmd_build() {
       --osinfo detect=on,require=off \
       --machine q35 \
       --memory 4096 --vcpus 2 \
-      --disk "path=$BASE,size=12,format=qcow2,bus=virtio" \
+      --disk "path=$NEW,size=12,format=qcow2,bus=virtio" \
       --network "network=$NET,model=virtio" \
       --location "$location" \
       --initrd-inject "$tmp/browsevm.ks" \
@@ -193,11 +204,12 @@ cmd_build() {
       --graphics none --serial "pty,log.file=$log,log.append=off" \
       --noautoconsole --noreboot --wait 300 >"$tmp/virt-install.out" 2>&1 &
   vi=$!
-  trap 'kill "$vi" 2>/dev/null; "${V[@]}" destroy "$BUILD" >/dev/null 2>&1; exit 130' INT TERM
+  trap 'kill "$vi" 2>/dev/null; "${V[@]}" destroy "$BUILD" >/dev/null 2>&1
+        "${V[@]}" undefine "$BUILD" >/dev/null 2>&1; rm -f "$NEW"; exit 130' INT TERM
   t0=$SECONDS
   while kill -0 "$vi" 2>/dev/null; do
     sleep "${BROWSEVM_PROGRESS_SECS:-20}"
-    size=$(du -m "$BASE" 2>/dev/null | cut -f1 || true)
+    size=$(du -m "$NEW" 2>/dev/null | cut -f1 || true)
     last=$(tail -c 6000 "$log" 2>/dev/null | tr '\r' '\n' | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' |
            plain | LC_ALL=C grep -a '[[:alnum:]]' | tail -n 1 | cut -c1-100 || true)
     [[ -n $last ]] || last="(virt-install) $(tr '\r' '\n' < "$tmp/virt-install.out" | plain |
@@ -214,30 +226,81 @@ cmd_build() {
     "${V[@]}" destroy "$BUILD" >/dev/null 2>&1 || true
     "${V[@]}" undefine "$BUILD" >/dev/null 2>&1 || true
     ((started_net)) && "${V[@]}" net-destroy "$NET" >/dev/null 2>&1
-    die "build failed (disk left at $BASE for a look; rerun with --force)"
+    die "build failed: $BASE not touched (the new disk stays at $NEW for a look; the next build removes it)"
   fi
 
   state=$("${V[@]}" domstate "$BUILD" 2>/dev/null || echo gone)
   [[ $state == "shut off" ]] || warn "domain state after install: $state"
   "${V[@]}" undefine "$BUILD" >/dev/null && ok "build domain removed (disk kept)"
   ((started_net)) && "${V[@]}" net-destroy "$NET" >/dev/null && ok "network $NET stopped again"
-  chown root:root "$BASE"
-  chmod 0600 "$BASE"
+  chown root:root "$NEW"
+  chmod 0600 "$NEW"
 
   echo
   echo "-- checks from the install (serial console)"
-  grep -a 'BROWSEVM:' "$log" | plain || warn "no BROWSEVM: lines in $log"
-  if grep -aq 'BROWSEVM: post done' "$log"; then
-    ok "base image: $BASE ($(du -h "$BASE" | cut -f1))"
-  else
-    warn "post-install did not finish - read $log"
-  fi
+  grep -a 'BROWSEVM: ' "$log" | plain || warn "no BROWSEVM: lines in $log"
+  ((keep)) && return 0
+  build_good "$log" || die "build not good: $BASE not touched, the new image stays at $NEW for a look"
+  swap_in 1
+  ok "base image: $BASE ($(du -h "$BASE" | cut -f1))"
+}
+
+# The new image takes the base's place in one rename (same directory): the base is never
+# half written, whatever stops a build. $1 = 1: the base before kept as .old (build by
+# hand); 0: gone (update)
+swap_in() {
+  if (( $1 )) && [[ -f $BASE ]]; then mv -f "$BASE" "$BASE.old"; fi
+  mv -f "$NEW" "$BASE"
+  chown root:root "$BASE"
+  chmod 0600 "$BASE"
+  restorecon -F "$BASE" 2>/dev/null || true
+  if (( ! $1 )); then rm -f "$BASE.old"; fi
 }
 
 vm_active() {
   local u
   for u in "${UNITS[@]}"; do systemctl is-active --quiet "$u" && return 0; done
   [[ $("${V[@]}" domstate "$DOM" 2>/dev/null) == running ]]
+}
+
+# browsevm-version.py <command> <args> as nobody: no capabilities, no new privileges, no
+# groups, an empty environment; the program comes on stdin (the root-owned copy, or a
+# clone in a home nobody cannot read). Its exit code is returned, its lines printed plain.
+version_tool() {
+  local rc=0 out
+  [[ -f $VERSION_PY ]] || { warn "$VERSION_PY missing"; return 2; }
+  out=$(cd / && env -i PATH=/usr/bin:/bin LC_ALL=C \
+          setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+                  --inh-caps=-all --bounding-set=-all \
+          /usr/bin/python3 -I -B - "$@" < "$VERSION_PY" 2>&1) || rc=$?
+  [[ -n $out ]] && printf '%s\n' "$out" | plain | sed 's/^/  /'
+  return "$rc"
+}
+
+# 0 = a repository has a newer browser than the base (rebuild); 1 = not, or the check
+# failed (warned: the weekly rebuild still comes)
+newer_out() {
+  local rc=0
+  version_tool newest "$FEDORA" "$(cat "$INFO" 2>/dev/null || true)" || rc=$?
+  case $rc in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) warn "browser version check failed (exit $rc): no early rebuild, the weekly one stays"
+       return 1 ;;
+  esac
+}
+
+cmd_newest() {
+  local rc=0
+  [[ $EUID -eq 0 ]] || die "run with sudo"
+  [[ -f $INFO ]] || warn "no $INFO yet: every browser counts as newer"
+  version_tool newest "$FEDORA" "$(cat "$INFO" 2>/dev/null || true)" || rc=$?
+  case $rc in
+    0) ok "the base has the newest browsers" ;;
+    1) ok "a newer browser is out: the next daily run rebuilds (now: sudo $0 update)" ;;
+    *) warn "check failed (exit $rc)" ;;
+  esac
+  return "$rc"
 }
 
 # good build = the install finished and both browsers are in the image
@@ -249,11 +312,12 @@ build_good() {
 }
 
 cmd_update() {
-  local iso="" older="" age now built log old_info rc
+  local iso="" older="" newer=0 age now built log old_info new_info rc
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --iso)      iso=${2:-}; shift ;;
       --if-older) older=${2:-}; shift ;;
+      --if-newer) newer=1 ;;
       *)          die "unknown option: $1" ;;
     esac
     shift
@@ -266,9 +330,14 @@ cmd_update() {
     now=$(date +%s)
     age=$(( (now - built) / 86400 ))
     if (( age < older )); then
-      ok "base image is $age days old (rebuilt at $older): nothing to do"; return 0
+      if (( newer )) && newer_out; then
+        ok "base image is $age days old, a repository has a newer browser: rebuild"
+      else
+        ok "base image is $age days old (rebuilt at $older): nothing to do"; return 0
+      fi
+    else
+      ok "base image is $age days old: rebuild"
     fi
-    ok "base image is $age days old: rebuild"
   fi
   if vm_active; then
     warn "the VM is in use: no rebuild now (next run)"; return 0
@@ -279,37 +348,41 @@ cmd_update() {
   [[ -n $iso ]] && ok "installer from the kept ISO $iso" || warn "no kept netinst ISO: installer from the network"
   old_info=$(cat "$INFO" 2>/dev/null || true)
   rm -f /run/browsevm-last-build
-  # a .old left by an older failed run is no fallback (the build moves the base there)
-  [[ -f $BASE ]] && rm -f "$BASE.old"
 
-  # the build in a subshell: its die ends the subshell, not this function
+  # the build in a subshell: its die ends the subshell, not this function. It writes
+  # $NEW only; $BASE changes in one rename below, once the new image is good
   if [[ -n $iso ]]; then
-    if ( cmd_build --force --iso "$iso" ); then rc=0; else rc=$?; fi
+    if ( cmd_build --force --keep-new --iso "$iso" ); then rc=0; else rc=$?; fi
   else
-    if ( cmd_build --force ); then rc=0; else rc=$?; fi
+    if ( cmd_build --force --keep-new ); then rc=0; else rc=$?; fi
   fi
   log=$(cat /run/browsevm-last-build 2>/dev/null || true)
   if ((rc == 0)) && build_good "$log"; then
-    rm -f "$BASE.old"
-    install -d -m 0755 "${INFO%/*}"
-    {
+    new_info=$(
       echo "built $(date +%s) $(date -Is)"
       grep -a 'BROWSEVM: browser [a-z-]*-[0-9]' "$log" | plain | sed 's/^.*BROWSEVM: browser /browser /'
       grep -a 'BROWSEVM: release ' "$log" | plain | sed 's/^.*BROWSEVM: release /release /'
-    } > "$INFO"
-    ok "new base image: old one deleted"
+    )
+    # a browser older than in the base before: a repository (or a mirror) serving an
+    # old signed version = a downgrade; the old base stays
+    if [[ -n $old_info ]] && ! version_tool older "$old_info" "$new_info"; then
+      rc=3
+      warn "a browser is older than in the base before (or missing): not taken"
+    fi
+  fi
+  if ((rc == 0)) && build_good "$log" && [[ -f $NEW ]]; then
+    swap_in 0
+    install -d -m 0755 "${INFO%/*}"
+    printf '%s\n' "$new_info" > "$INFO"
+    ok "new base image in place (one rename), the old one deleted"
     echo "-- before:"
     if [[ -n $old_info ]]; then printf '%s\n' "$old_info" | grep -v '^built '; else echo "(no $INFO yet)"; fi
     echo "-- now:"
     grep -v '^built ' "$INFO"
     return 0
   fi
-  warn "build not good (rc $rc): the old base stays"
-  if [[ -f $BASE.old ]]; then
-    mv -f "$BASE.old" "$BASE" && chown root:root "$BASE" && chmod 0600 "$BASE"
-    restorecon -F "$BASE" 2>/dev/null || true
-    ok "old base image back"
-  fi
+  warn "build not good (rc $rc): the base stays as it was"
+  rm -f "$NEW"
   die "update failed (serial log: ${log:-none})"
 }
 
@@ -352,7 +425,7 @@ cmd_install() {
   done
   for f in domain.xml browsevm-ctl.sh browsevm-view.sh browsevm@.service 60-browsevm.rules browsevm.desktop \
            browsevm-brave.desktop browsevm-update.service browsevm-update.timer browsevm.ks browsevm.sh \
-           browsevm-wlrelay.py; do
+           browsevm-wlrelay.py browsevm-version.py; do
     [[ -f $HERE/$f ]] || die "$HERE/$f missing: run from the repo"
   done
   "${V[@]}" net-info "$NET" >/dev/null 2>&1 || die "network $NET missing: sudo ./harden-workstation.sh browsevm"
@@ -394,13 +467,14 @@ cmd_install() {
   install -d -m 0755 "$LIB"
   put 0755 "$HERE/browsevm.sh" "$LIB/browsevm.sh"
   put 0644 "$HERE/browsevm.ks" "$LIB/browsevm.ks"
+  put 0644 "$HERE/browsevm-version.py" "$LIB/browsevm-version.py"
   # the launcher runs it with python3 -I (beta: BROWSEVM_RELAY=0 starts without it)
   put 0644 "$HERE/browsevm-wlrelay.py" "$LIB/browsevm-wlrelay.py"
   put 0644 "$HERE/browsevm-update.service" /etc/systemd/system/browsevm-update.service
   put 0644 "$HERE/browsevm-update.timer" /etc/systemd/system/browsevm-update.timer
   systemctl daemon-reload
   if systemctl enable --now browsevm-update.timer >/dev/null 2>&1; then
-    ok "browsevm-update.timer enabled: daily check, rebuild when the base is 7 days old"
+    ok "browsevm-update.timer enabled: daily check, rebuild when the base is 7 days old or a browser is newer"
   else
     warn "could not enable browsevm-update.timer"
   fi
@@ -487,7 +561,8 @@ cmd_report() {
 case "${1:-}" in
   build)   shift; cmd_build "$@" ;;
   update)  shift; cmd_update "$@" ;;
+  newest)  shift; cmd_newest "$@" ;;
   install) shift; cmd_install "$@" ;;
   report)  shift; cmd_report "$@" ;;
-  *)       sed -n '3,12p' "$0"; exit 2 ;;
+  *)       sed -n '3,14p' "$0"; exit 2 ;;
 esac

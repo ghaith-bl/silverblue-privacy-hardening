@@ -1,5 +1,5 @@
 # browsevm-update.timer - once a day: browsevm-update.service rebuilds the base image
-# when it is BROWSEVM_MAX_AGE_DAYS old (docs/browsevm.md). Persistent: a day missed while
+# when it is BROWSEVM_MAX_AGE_DAYS old or a browser is newer (docs/browsevm.md). Persistent: a day missed while
 # the laptop was off runs at the next start (after 15 min).
 
 [Unit]
