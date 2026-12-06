@@ -72,7 +72,8 @@ class ReleaseTag(unittest.TestCase):
         if os.geteuid() == 0 and not self._testMethodName.startswith("test_root"):
             self.skipTest("as a user (the root run checks the refusal only)")
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d)
+        # a git that still writes in the background must not fail the cleanup
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
         d = self.d
         os.mkdir(os.path.join(d, "bin"))
         fake = os.path.join(d, "bin", "ssh-keygen")
@@ -84,7 +85,12 @@ class ReleaseTag(unittest.TestCase):
                         RELEASE_OUTBOX=f"{d}/outbox", GIT_CONFIG_NOSYSTEM="1",
                         GIT_CONFIG_GLOBAL=f"{d}/gitconfig", FAKE_PASS="yes")
         with open(f"{d}/gitconfig", "w") as f:
+            # no git work in the background: a push to the bare origin starts `gc --auto`
+            # there detached; it was still writing (bitmap-ref-tips_*) while the test
+            # removed the folder (CI 2026-12-06: FileNotFoundError in rmtree)
             f.write("[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n"
+                    "[gc]\n\tauto = 0\n\tautoDetach = false\n[receive]\n\tautogc = false\n"
+                    "[maintenance]\n\tauto = false\n[fetch]\n\twriteCommitGraph = false\n"
                     "[protocol \"file\"]\n\tallow = always\n")
         self.origin = f"{d}/sectop.git"
         self.git("init", "-q", "--bare", "-b", "main", self.origin)
