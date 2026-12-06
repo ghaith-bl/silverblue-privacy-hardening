@@ -14,11 +14,18 @@ Discovery: nmap's ARP ping (`nmap -sn -PR -n -e <uplink>`) on the uplink's subne
 not IP: hostfw and Mullvad's kill switch (both nftables inet tables) are not in its way,
 so nothing is opened for it.
 
-Port / service scan (--ports, --thorough): nmap runs in its own transient scope
-(system.slice/lan-scan-<stamp>.scope) and sends IP packets through the kernel
-(--send-ip), so every probe passes hostfw and Mullvad's rules. For the scan only:
-- hostfw: sets lan_scan_cg (the scope) and lan_scan4 (the devices), with a timeout, rule
-  out_lan_scan: only this scope, only to these addresses. Inbound stays as it is
+nmap never runs as root (audit 2026-12-05 L3: it parses answers of devices that may be
+hostile): every nmap run is its own transient service lan-scan-nmap-<stamp>.service
+(systemd-run --pipe --wait) with a throwaway user (DynamicUser), only CAP_NET_RAW +
+CAP_NET_ADMIN, read-only system, no home, no devices, a syscall filter, IP only to the
+scanned subnet (NMAP_PROPS). nmap's XML goes to its stdout = a root-only file this
+script opened (the descriptor is handed over), so it needs no writable path. While it
+runs, the script prints the user id and capabilities nmap has.
+
+Port / service scan (--ports, --thorough): nmap's service sends IP packets through the
+kernel (--send-ip), so every probe passes hostfw and Mullvad's rules. For the scan only:
+- hostfw: sets lan_scan_cg (the service's cgroup) and lan_scan4 (the devices), with a
+  timeout, rule out_lan_scan: only this service, only to these addresses. Inbound stays as it is
   (the uplink's firewalld zone must be drop or block: checked).
 - Mullvad: local network sharing block -> allow for the scan, back to block after it.
   Three safety nets: try / finally (also on Ctrl-C, SIGTERM, SIGHUP), a systemd timer
@@ -122,7 +129,42 @@ SHARE_PORTS = 64
 RESTORE_UNIT = "lan-scan-restore.service"           # firewall/lan-scan-restore.service
 RESTORE_UNIT_FILE = "/etc/systemd/system/" + RESTORE_UNIT
 SAFETY = "lan-scan-safety"                          # transient timer + service
-SCOPE_PREFIX = "lan-scan-"                          # system.slice/lan-scan-<stamp>.scope
+SCAN_PREFIX = "lan-scan-nmap-"                      # system.slice/lan-scan-nmap-<stamp>.service
+# nmap's transient service (module docstring). DynamicUser + only the two capabilities raw
+# scans need (nmap --privileged). Started through python (bin_t: unconfined_service_t, as
+# hostfw-noscope.service): no SELinux domain change at nmap's exec, which NoNewPrivileges
+# would refuse. No MemoryDenyWriteExecute: nmap's PCRE2 may use its JIT (-sV).
+NMAP_PROPS = (
+    "DynamicUser=yes",
+    "AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN",
+    "CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN",
+    "NoNewPrivileges=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "ProtectProc=invisible",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service",
+    "SystemCallErrorNumber=EPERM",
+    "RestrictAddressFamilies=AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_UNIX",
+    "IPAddressDeny=any",
+    "UMask=0077",
+    "TasksMax=16",
+)
+
+
+CAP_NAMES = {12: "net_admin", 13: "net_raw"}
 MARKER_NAME = "mullvad-lan.restore"                 # in VAR: the unit reads the same path
 SAFE_ZONES = ("drop", "block")
 # quick: every device; thorough: one device, asked again
@@ -325,34 +367,126 @@ def ask(tty: str = "/dev/tty", out=say, choices=("1", "2", "0")) -> str:
 
 # --- nmap ---------------------------------------------------------------------------------
 
-def discover_argv(dev: str, subnet, xml_path: str) -> list:
-    return [NMAP, "-sn", "-PR", "-n", "-e", dev, "--max-retries", "2", "-oX", xml_path,
-            str(subnet)]
+def discover_argv(dev: str, subnet) -> list:
+    """ARP ping; XML to stdout (-oX -: nmap's screen output, which has MACs, is off)."""
+    return [NMAP, "--privileged", "-sn", "-PR", "-n", "-e", dev, "--max-retries", "2",
+            "-oX", "-", str(subnet)]
 
 
-def run_nmap(argv: list, timeout: int = SCAN_TIMEOUT, every: int = 10) -> int:
-    """nmap with its screen output thrown away (it has MACs); a line every `every` s."""
-    say("  " + " ".join(argv[:-3]) + " -oX <root-only file> " + argv[-1])
+def go_wrapper(nmap: str) -> str:
+    """Python run inside the service: wait for "go" (a port scan: the hostfw window is
+    open), then become nmap (only that path). stdin is the pipe from this script:
+    /dev/null for nmap."""
+    return ("import os, sys\n"
+            f"if sys.argv[1:2] != [{nmap!r}] or sys.stdin.readline().strip() != 'go':\n"
+            "    sys.exit(3)\n"
+            "os.dup2(os.open(os.devnull, os.O_RDONLY), 0)\n"
+            "os.execv(sys.argv[1], sys.argv[1:])\n")
+
+
+def service_argv(unit: str, subnet, timeout: int, inner: list) -> list:
+    """nmap (inner) as the transient service <unit> (NMAP_PROPS), IP only to subnet; the
+    service gets this script's stdin / stdout / stderr (--pipe) and it waits for it."""
+    props = list(NMAP_PROPS) + [f"IPAddressAllow={subnet}",
+                                f"RuntimeMaxSec={int(timeout) + 60}"]
+    return ([SYSTEMD_RUN, "--quiet", "--pipe", "--wait", "--collect", f"--unit={unit}",
+             "--slice=system.slice", "--service-type=exec",
+             "--description=lan-scan: nmap, throwaway user, network capabilities only"]
+            + [f"--property={p}" for p in props]
+            + ["--", PYTHON, "-I", "-B", "-c", go_wrapper(NMAP)] + list(inner))
+
+
+def caps_text(hex_mask: str) -> str:
+    """CapEff of /proc/<pid>/status -> 'net_admin net_raw' (other bits by number)."""
+    try:
+        v = int(hex_mask, 16)
+    except ValueError:
+        return "?"
+    names = [CAP_NAMES.get(b, f"cap{b}") for b in range(64) if v >> b & 1]
+    return " ".join(names) or "none"
+
+
+def nmap_identity(unit: str) -> str:
+    """Who nmap runs as: 'uid 61234, capabilities net_admin net_raw', '' if not readable."""
+    rc, out = _cmd([SYSTEMCTL, "show", "-p", "MainPID", "--value", unit])
+    pid = out.strip()
+    if rc != 0 or not pid.isdigit() or pid == "0":
+        return ""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+            st = dict(ln.split(":", 1) for ln in f.read().splitlines() if ":" in ln)
+        uid = st["Uid"].split()[1]                       # effective
+        return f"uid {uid}, capabilities {caps_text(st['CapEff'].strip())}"
+    except (OSError, KeyError, IndexError, ValueError):
+        return ""
+
+
+def run_service(argv: list, unit: str, subnet, xml_path: str, timeout: int,
+                every: int = 15, opened=None) -> int:
+    """nmap (argv) in its service <unit>: start, wait for the cgroup, opened(cg_rel) (the
+    hostfw window of a port scan; False = stop), say go, wait (a line every `every` s,
+    killed after `timeout` s). XML -> xml_path (root 0600). nmap's stderr: 5 lines,
+    MACs masked."""
+    cg_rel = f"system.slice/{unit}.service"
     err_f = tempfile.TemporaryFile()       # not a pipe: a chatty nmap cannot block on it
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=err_f, env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
+    fd = os.open(xml_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        p = subprocess.Popen(service_argv(unit, subnet, timeout, argv),
+                             stdin=subprocess.PIPE, stdout=fd, stderr=err_f,
+                             env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
+    finally:
+        os.close(fd)
     t0 = time.monotonic()
+    while not os.path.isdir(os.path.join(CGROOT, cg_rel)):
+        if p.poll() is not None or time.monotonic() - t0 > 15:
+            p.kill()
+            p.wait()
+            say(f"  service {unit}.service did not start")
+            _say_err(err_f)
+            return 2
+        time.sleep(0.1)
+    if opened is not None and not opened(cg_rel):
+        p.kill()
+        p.wait()
+        _cmd([SYSTEMCTL, "stop", f"{unit}.service"])
+        return 2
+    try:
+        p.stdin.write(b"go\n")
+        p.stdin.close()
+    except OSError:
+        pass
+    time.sleep(0.3)
+    who = nmap_identity(f"{unit}.service")
+    if who:
+        say(f"  nmap runs as {who}")
     nxt = every
     while p.poll() is None:
         time.sleep(0.5)
         el = time.monotonic() - t0
         if el >= nxt:
-            say(f"  ... nmap running {int(el)} s")
+            say(f"  ... nmap running {int(el // 60)} min {int(el % 60)} s")
             nxt += every
         if el > timeout:
             p.kill()
+            _cmd([SYSTEMCTL, "stop", f"{unit}.service"])
             say(f"  nmap killed after {timeout} s")
+    _say_err(err_f)
+    return p.returncode
+
+
+def _say_err(err_f) -> None:
     err_f.seek(0)
     err = err_f.read(1 << 16).decode("utf-8", "replace")
     err_f.close()
     for line in err.splitlines()[:5]:
-        say("  nmap: " + clean(ANY_MAC.sub("<mac>", line), 160))
-    return p.returncode
+        say("  nmap: " + mask_line(clean(ANY_MAC.sub("<mac>", line), 160)))
+
+
+def run_nmap(argv: list, unit: str, subnet, xml_path: str,
+             timeout: int = SCAN_TIMEOUT) -> int:
+    """Discovery: nmap's service, no window (ARP is not IP)."""
+    say("  " + " ".join(argv[:-3]) + " -oX <root-only file> " + argv[-1])
+    return run_service(argv, unit, subnet, xml_path, timeout, every=10)
 
 
 def parse_xml(text: str) -> list:
@@ -504,34 +638,12 @@ def port_spec(services_text: str, plan: dict) -> str:
     return f"T:{tcp},U:{udp}"
 
 
-def ports_argv(dev: str, spec: str, plan: dict, xml_path: str, targets: list) -> list:
-    return ([NMAP, "-sS", "-sU", "-p", spec, "-sV"] + plan["version"] + plan["os"]
+def ports_argv(dev: str, spec: str, plan: dict, targets: list) -> list:
+    return ([NMAP, "--privileged", "-sS", "-sU", "-p", spec, "-sV"] + plan["version"]
+            + plan["os"]
             + ["-Pn", "-n", "-T4", "--max-retries", "2",
                "--host-timeout", f"{plan['host_timeout']}m", "--send-ip", "-e", dev,
-               "-oX", xml_path] + list(targets))
-
-
-def scope_argv(unit: str, inner: list) -> list:
-    """nmap in its own transient scope (cgroup system.slice/<unit>.scope); it waits for
-    "go" on stdin, so the hostfw window holds the scope before the first packet."""
-    me = os.path.realpath(__file__)
-    return ([SYSTEMD_RUN, "--quiet", "--scope", "--collect", f"--unit={unit}",
-             "--slice=system.slice", "--", PYTHON, "-IB", me, "--exec-when-go",
-             "--"] + inner)
-
-
-def exec_when_go(argv: list) -> int:
-    """Inside the scope: wait for "go" (the window is open), then become nmap."""
-    if not argv or not os.path.isabs(argv[0]) or os.path.basename(argv[0]) != "nmap":
-        print("lan-scan: --exec-when-go runs nmap only", file=sys.stderr)
-        return 2
-    line = sys.stdin.readline()
-    if line.strip() != "go":
-        return 1
-    fd = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(fd, 0)
-    os.execv(argv[0], argv)
-    return 2                                        # not reached
+               "-oX", "-"] + list(targets))
 
 
 TOKEN = re.compile(r"[A-Za-z0-9+/=_-]+")
@@ -783,8 +895,15 @@ def scan_sets_loaded() -> bool:
 
 
 def restore_unit_ok() -> bool:
+    """Installed, enabled, and the version that stops nmap's services (not the old
+    scopes): an older file -> sudo firewall/hostfw.sh install."""
     rc, out = _cmd([SYSTEMCTL, "is-enabled", RESTORE_UNIT])
-    return os.path.exists(RESTORE_UNIT_FILE) and out.strip() == "enabled"
+    try:
+        with open(RESTORE_UNIT_FILE, encoding="utf-8", errors="replace") as f:
+            current = f'"{SCAN_PREFIX}*.service"' in f.read(1 << 16)
+    except OSError:
+        return False
+    return current and out.strip() == "enabled"
 
 
 def refuse_ports(zone, sets_loaded: bool, unit_ok: bool, lan_state) -> str:
@@ -795,7 +914,8 @@ def refuse_ports(zone, sets_loaded: bool, unit_ok: bool, lan_state) -> str:
     if not sets_loaded:
         return "hostfw has no scan sets: old ruleset (sudo systemctl reload hostfw.service)"
     if not unit_ok:
-        return f"{RESTORE_UNIT} is not installed / enabled (sudo firewall/hostfw.sh install)"
+        return (f"{RESTORE_UNIT} is not installed / enabled or is an older version "
+                "(sudo firewall/hostfw.sh install)")
     if lan_state is None:
         return "Mullvad's local network sharing setting is not readable (mullvad lan get)"
     return ""
@@ -920,17 +1040,17 @@ def safety_start(minutes: int) -> int:
     return rc
 
 
-def close_window(scope=None) -> list:
-    """Back to normal: the scan's scope (or the tool's slice) stopped, both scan sets
-    empty, Mullvad's local network sharing back to block when the marker says this tool
-    changed it, the safety timer stopped. -> problems (empty = all fine). No scope given
-    (--restore, a window left open): every scan scope and the tool's slice stopped, a
-    tool output left behind removed."""
+def close_window(unit=None) -> list:
+    """Back to normal: the scan's nmap service (or the tool's slice) stopped, both scan
+    sets empty, Mullvad's local network sharing back to block when the marker says this
+    tool changed it, the safety timer stopped. -> problems (empty = all fine). No unit
+    given (--restore, a window left open): every nmap service of this tool and the tool's
+    slice stopped, a tool output left behind removed."""
     bad = []
-    if scope:
-        _cmd([SYSTEMCTL, "stop", scope])
+    if unit:
+        _cmd([SYSTEMCTL, "stop", unit])
     else:
-        _cmd([SYSTEMCTL, "stop", SCOPE_PREFIX + "*.scope"])
+        _cmd([SYSTEMCTL, "stop", SCAN_PREFIX + "*.service"])
         _cmd([SYSTEMCTL, "stop", TOOL_SLICE])
         drop_output()
     for n in ("lan_scan4", "lan_scan_cg"):
@@ -956,54 +1076,21 @@ def hostfw_loaded() -> bool:
     return _cmd([NFT, "list", "table", "inet", "hostfw"])[0] == 0
 
 
-def run_scoped(argv: list, unit: str, hosts: list, window: int, timeout: int,
-               every: int = 15) -> int:
-    """nmap (argv) in scope <unit>: start, wait for the cgroup, open the hostfw window for
-    it, say go, wait (a line every `every` s, killed after `timeout` s). nmap's screen
-    output is thrown away (MACs); its stderr: 5 lines, MACs masked."""
-    cg_rel = f"system.slice/{unit}.scope"
-    say("  " + " ".join(argv[:4]) + " <ports> " + " ".join(argv[5:-len(hosts) - 2])
+def run_scoped(argv: list, unit: str, subnet, hosts: list, xml_path: str, window: int,
+               timeout: int) -> int:
+    """Port scan: nmap's service <unit>; once its cgroup is there the hostfw window opens
+    for it (only this service, only to hosts), then go."""
+    say("  " + " ".join(argv[:5]) + " <ports> " + " ".join(argv[6:-len(hosts) - 2])
         + " -oX <root-only file> " + " ".join(hosts))
-    err_f = tempfile.TemporaryFile()
-    p = subprocess.Popen(scope_argv(unit, argv), stdin=subprocess.PIPE,
-                         stdout=subprocess.DEVNULL, stderr=err_f,
-                         env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
-    t0 = time.monotonic()
-    while not os.path.isdir(os.path.join(CGROOT, cg_rel)):
-        if p.poll() is not None or time.monotonic() - t0 > 15:
-            p.kill()
-            p.wait()
-            say(f"  scope {unit}.scope did not start")
-            return 2
-        time.sleep(0.1)
-    if nft_stdin(window_rules(cg_rel, hosts, window)) != 0:
-        p.kill()
-        p.wait()
-        say("  hostfw window: nft add element failed")
-        return 2
-    say(f"  hostfw window open: {cg_rel} -> {len(hosts)} address(es), closes by itself "
-        f"after {window} min")
-    try:
-        p.stdin.write(b"go\n")
-        p.stdin.close()
-    except OSError:
-        pass
-    nxt = every
-    while p.poll() is None:
-        time.sleep(0.5)
-        el = time.monotonic() - t0
-        if el >= nxt:
-            say(f"  ... nmap running {int(el // 60)} min {int(el % 60)} s")
-            nxt += every
-        if el > timeout:
-            p.kill()
-            say(f"  nmap killed after {timeout} s")
-    err_f.seek(0)
-    err = err_f.read(1 << 16).decode("utf-8", "replace")
-    err_f.close()
-    for line in err.splitlines()[:5]:
-        say("  nmap: " + mask_line(clean(line, 160)))
-    return p.returncode
+
+    def opened(cg_rel: str) -> bool:
+        if nft_stdin(window_rules(cg_rel, hosts, window)) != 0:
+            say("  hostfw window: nft add element failed")
+            return False
+        say(f"  hostfw window open: {cg_rel} -> {len(hosts)} address(es), closes by "
+            f"itself after {window} min")
+        return True
+    return run_service(argv, unit, subnet, xml_path, timeout, opened=opened)
 
 
 def run_unit(gw: str, window: int, timeout: int, every: int = 15) -> int:
@@ -1233,15 +1320,14 @@ def parse_args(argv: list):
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["--exec-when-go"] and argv[1:2] == ["--"]:
-        return exec_when_go(argv[2:])
     parsed = parse_args(argv)
     if parsed is None:
         print(USAGE, file=sys.stderr)
         return 2
     mode, addr = parsed
     if os.geteuid() != 0:
-        print("lan-scan: run with sudo (nmap's ARP ping needs root)", file=sys.stderr)
+        print("lan-scan: run with sudo (starts nmap's service; hostfw / Mullvad for a scan)",
+              file=sys.stderr)
         return 2
     os.umask(0o077)
     if mode == "restore":
@@ -1336,7 +1422,8 @@ def _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state, gw_m
     xml_path = os.path.join(d, f"{stamp}-discovery.xml")
     say(f"== discovery: ARP ping of {subnet} (about 5-30 s)")
     try:
-        rc = run_nmap(discover_argv(dev, subnet, xml_path))
+        rc = run_nmap(discover_argv(dev, subnet), f"{SCAN_PREFIX}{stamp}-arp", subnet,
+                      xml_path)
         if rc != 0:
             say(f"STOP: nmap exit {rc}")
             return 2
@@ -1411,7 +1498,7 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
     if ask(choices=("1", "0")) != "1":
         say("stopped: nothing scanned, nothing changed")
         return 1
-    unit = f"{SCOPE_PREFIX}{stamp}"
+    unit = f"{SCAN_PREFIX}{stamp}-ports"
     xml_path = os.path.join(d, f"{stamp}-{mode}-ports.xml")
     t_start = int(time.time())
     bad = []
@@ -1434,13 +1521,13 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
                      json.dumps({"start": t_start, "until": t_start + 60 * (window + 2),
                                  "kind": mode}) + "\n")
         say(f"== nmap ({time.strftime('%H:%M:%S')})")
-        rc = run_scoped(ports_argv(dev, spec, plan, xml_path, targets), unit, targets,
-                        window, 60 * window)
+        rc = run_scoped(ports_argv(dev, spec, plan, targets), unit, subnet, targets,
+                        xml_path, window, 60 * window)
     except KeyboardInterrupt:
         say("stopped (Ctrl-C)")
         rc = 130
     finally:
-        bad = close_window(f"{unit}.scope")
+        bad = close_window(f"{unit}.service")
         t_end = int(time.time())
         try:
             os.unlink(os.path.join(RUN_DIR, "lan-scan.active"))
@@ -1448,7 +1535,8 @@ def _ports(mode, targets, hosts, d, keep_files, key, dev, net, today, lan_state,
             pass
         write_public(os.path.join(RUN_DIR, "lan-scan.last"),
                      json.dumps({"start": t_start, "end": t_end, "kind": mode}) + "\n")
-        say(f"window closed: hostfw scan sets empty, scope stopped ({t_end - t_start} s)")
+        say(f"window closed: hostfw scan sets empty, nmap's service stopped "
+            f"({t_end - t_start} s)")
         for b in bad:
             say(f"FAIL: {b}")
     if bad:

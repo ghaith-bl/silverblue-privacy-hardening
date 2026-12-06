@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -116,9 +117,57 @@ class NetworkTest(unittest.TestCase):
         self.assertFalse(LS.random_mac(GW_MAC))
 
     def test_argv(self):
-        argv = LS.discover_argv("wlo1", ipaddress.IPv4Network(NET), "/x.xml")
-        self.assertEqual(argv, [LS.NMAP, "-sn", "-PR", "-n", "-e", "wlo1", "--max-retries", "2",
-                                "-oX", "/x.xml", NET])
+        argv = LS.discover_argv("wlo1", ipaddress.IPv4Network(NET))
+        self.assertEqual(argv, [LS.NMAP, "--privileged", "-sn", "-PR", "-n", "-e", "wlo1",
+                                "--max-retries", "2", "-oX", "-", NET])
+
+    def test_nmap_service_least_privilege(self):
+        """audit 2026-12-05 L3: nmap is never root. Its own transient service: throwaway
+        user, CAP_NET_RAW + CAP_NET_ADMIN only, read-only system, IP to the subnet only,
+        XML on stdout (handed-over root file), started through python (no SELinux domain
+        change under NoNewPrivileges)."""
+        inner = LS.discover_argv("wlo1", ipaddress.IPv4Network(NET))
+        sv = LS.service_argv("lan-scan-nmap-1-arp", NET, 600, inner)
+        cut = sv.index("--")
+        opts, cmd = sv[:cut], sv[cut + 1:]
+        self.assertEqual(opts[:8], [LS.SYSTEMD_RUN, "--quiet", "--pipe", "--wait",
+                                    "--collect", "--unit=lan-scan-nmap-1-arp",
+                                    "--slice=system.slice", "--service-type=exec"])
+        props = {o[len("--property="):] for o in opts if o.startswith("--property=")}
+        for p in ("DynamicUser=yes", "NoNewPrivileges=yes", "ProtectSystem=strict",
+                  "ProtectHome=yes", "PrivateDevices=yes", "PrivateTmp=yes",
+                  "CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN",
+                  "AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN",
+                  "SystemCallFilter=@system-service", "RestrictNamespaces=yes",
+                  "IPAddressDeny=any", f"IPAddressAllow={NET}", "RuntimeMaxSec=660"):
+            self.assertIn(p, props)
+        self.assertFalse([p for p in props if p.startswith(("User=", "Group="))])
+        self.assertNotIn("CAP_SYS_ADMIN", " ".join(props))
+        self.assertEqual(cmd[:5], [LS.PYTHON, "-I", "-B", "-c", LS.go_wrapper(LS.NMAP)])
+        self.assertEqual(cmd[5:], inner)
+        self.assertTrue(LS.SCAN_PREFIX.startswith("lan-scan-nmap-"))
+        with open(ROOT + "/tools/lan-scan.py") as f:
+            self.assertNotIn("--scope", f.read())
+
+    def test_go_wrapper(self):
+        """Inside the service: only the nmap path, only after "go"; nmap's stdin is
+        /dev/null."""
+        code = LS.go_wrapper("/bin/sh")
+
+        def run(path, stdin, *args):
+            return subprocess.run([sys.executable, "-I", "-c", code, path, *args],
+                                  input=stdin, capture_output=True, text=True, timeout=30)
+        r = run("/bin/sh", "go\n", "-c", "read x || echo stdin-empty; echo ran")
+        self.assertEqual((r.returncode, r.stdout), (0, "stdin-empty\nran\n"))
+        self.assertEqual(run("/bin/sh", "no\n", "-c", "echo ran").returncode, 3)
+        self.assertEqual(run("/bin/echo", "go\n", "ran").returncode, 3)   # not nmap's path
+        self.assertEqual(run("/bin/sh", "", "-c", "echo ran").returncode, 3)
+
+    def test_caps_text(self):
+        self.assertEqual(LS.caps_text("0000000000003000"), "net_admin net_raw")
+        self.assertEqual(LS.caps_text("0000000000000000"), "none")
+        self.assertEqual(LS.caps_text("0000000000203000"), "net_admin net_raw cap21")
+        self.assertEqual(LS.caps_text("zz"), "?")
 
 
 class FilesTest(unittest.TestCase):
@@ -205,11 +254,18 @@ class MainTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(d))
         xml_text = SCAN.replace("\u00e9", "")
-        tools = {"nmap": "out=; p=; for a; do [ \"$p\" = -oX ] && out=$a; p=$a; done\n"
-                         f"printf '%s' '{xml_text}' > \"$out\"\n"
+        tools = {"nmap": "case \" $* \" in *' -oX - '*) ;; *) exit 9;; esac\n"
+                         f"printf '%s' '{xml_text}'\n"
                          f"echo 'MAC Address: {TV_MAC.upper()}' >&2\n",
                  "nft": "echo 'chain enforce { reject }'\n",
-                 "mullvad": "echo 'Connected to relay'\n"}
+                 "mullvad": "echo 'Connected to relay'\n",
+                 # nmap's service: its cgroup appears, then the command runs with this
+                 # process's stdin / stdout / stderr (--pipe)
+                 "systemd-run": "unit=; while [ \"$1\" != -- ]; do case $1 in --unit=*) "
+                                "unit=${1#--unit=};; esac; shift; done; shift\n"
+                                f"mkdir -p {d}/cg/system.slice/$unit.service\n"
+                                "exec \"$@\"\n",
+                 "systemctl": "exit 0\n"}
         for name, body in tools.items():
             with open(os.path.join(d, name), "w") as f:
                 f.write("#!/bin/sh\n" + body)
@@ -219,10 +275,13 @@ class MainTest(unittest.TestCase):
         with open(os.path.join(d, "arp"), "w") as f:
             f.write(ARP)
         old = {k: getattr(LS, k) for k in ("ROUTE", "ARP", "NMAP", "NFT", "MULLVAD", "ETC",
-                                           "KEY", "KNOWN", "VAR", "ask")}
+                                           "KEY", "KNOWN", "VAR", "ask", "SYSTEMD_RUN",
+                                           "SYSTEMCTL", "CGROOT", "PYTHON")}
         self.addCleanup(lambda: [setattr(LS, k, v) for k, v in old.items()])
         LS.ROUTE, LS.ARP = os.path.join(d, "route"), os.path.join(d, "arp")
         LS.NMAP, LS.NFT, LS.MULLVAD = (os.path.join(d, n) for n in ("nmap", "nft", "mullvad"))
+        LS.SYSTEMD_RUN, LS.SYSTEMCTL = os.path.join(d, "systemd-run"), os.path.join(d, "systemctl")
+        LS.CGROOT, LS.PYTHON = os.path.join(d, "cg"), sys.executable
         LS.ETC = os.path.join(d, "etc")
         LS.KEY, LS.KNOWN, LS.VAR = LS.ETC + "/k", LS.ETC + "/known", os.path.join(d, "var")
         for answer in ("2", "1", "1"):
@@ -295,25 +354,23 @@ class PortScanTest(unittest.TestCase):
             LS.port_spec("# nothing\n", LS.PLANS["quick"])
 
     def test_argv(self):
-        argv = LS.ports_argv("wlo1", "T:80,U:53", LS.PLANS["quick"], "/x.xml", [GW, TV])
-        self.assertEqual(argv[:6], [LS.NMAP, "-sS", "-sU", "-p", "T:80,U:53", "-sV"])
+        argv = LS.ports_argv("wlo1", "T:80,U:53", LS.PLANS["quick"], [GW, TV])
+        self.assertEqual(argv[:7], [LS.NMAP, "--privileged", "-sS", "-sU", "-p", "T:80,U:53",
+                                    "-sV"])
         for opt in ("--version-light", "--osscan-limit", "-Pn", "-n", "-T4", "--send-ip"):
             self.assertIn(opt, argv)
         self.assertEqual(argv[argv.index("--host-timeout") + 1], "10m")
         self.assertEqual(argv[argv.index("-e") + 1], "wlo1")
-        self.assertEqual(argv[-4:], ["-oX", "/x.xml", GW, TV])
-        t = LS.ports_argv("wlo1", "T:1-65535,U:53", LS.PLANS["thorough"], "/x.xml", [TV])
+        self.assertEqual(argv[-4:], ["-oX", "-", GW, TV])
+        t = LS.ports_argv("wlo1", "T:1-65535,U:53", LS.PLANS["thorough"], [TV])
         self.assertNotIn("--version-light", t)
         self.assertEqual(t[t.index("--host-timeout") + 1], "40m")
-        sc = LS.scope_argv("lan-scan-1", argv)
-        self.assertEqual(sc[:7], [LS.SYSTEMD_RUN, "--quiet", "--scope", "--collect",
-                                  "--unit=lan-scan-1", "--slice=system.slice", "--"])
-        self.assertEqual(sc[sc.index("--exec-when-go") + 1:], ["--"] + argv)
 
     def test_window_rules(self):
-        text = LS.window_rules("system.slice/lan-scan-1.scope", [GW, TV], 15)
+        text = LS.window_rules("system.slice/lan-scan-nmap-1.service", [GW, TV], 15)
         self.assertEqual(text.splitlines(), [
-            'add element inet hostfw lan_scan_cg { "system.slice/lan-scan-1.scope" timeout 15m }',
+            'add element inet hostfw lan_scan_cg { "system.slice/lan-scan-nmap-1.service" '
+            'timeout 15m }',
             f"add element inet hostfw lan_scan4 {{ {GW} timeout 15m, {TV} timeout 15m }}"])
 
     def test_args(self):
@@ -386,7 +443,7 @@ class PortScanTest(unittest.TestCase):
         self.assertEqual(len(execs), 1)
         self.assertTrue(execs[0].startswith("ExecStart=/bin/sh -c '"))
         body = unit[unit.index("ExecStart="):unit.index("\nProtectHome=yes")]
-        for part in ('/usr/bin/systemctl stop "lan-scan-*.scope"',
+        for part in ('/usr/bin/systemctl stop "lan-scan-nmap-*.service"',
                      f"/usr/bin/systemctl stop {LS.TOOL_SLICE}", f"rm -f {LS.TOOL_OUT};",
                      '/usr/sbin/nft flush set inet hostfw "$$s"', "for s in lan_scan4 lan_scan_cg",
                      '"$$rc" -ge 126', "cannot run nft", "/usr/bin/mullvad lan set block"):
@@ -403,7 +460,7 @@ class PortScanTest(unittest.TestCase):
         out = nft[nft.index("chain output {"):nft.index("chain forward {")]
         self.assertLess(out.index("@lan_scan_cg"), out.index("th dport { 53, 853 }"))
         self.assertIn('log prefix "HFW-OUT-LAN-SCAN: "', nft)
-        self.assertTrue(LS.SCOPE_PREFIX.startswith("lan-scan-"))
+        self.assertIn(f'"{LS.SCAN_PREFIX}*.service"', unit)      # restore_unit_ok's test
 
     def test_summary_for_sectop(self):
         got = LS.parse_ports(PORTS)
@@ -454,13 +511,6 @@ class PortScanTest(unittest.TestCase):
             self.assertNotIn("aaaa1111", nets)
         finally:
             os.umask(old_umask)
-
-    def test_exec_when_go_only_nmap(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(LS.exec_when_go(["/bin/sh", "-c", "true"]), 2)
-            self.assertEqual(LS.exec_when_go([]), 2)
-            self.assertEqual(LS.exec_when_go(["nmap", "-sn"]), 2)          # not absolute
-            self.assertEqual(LS.exec_when_go([LS.PYTHON, "-c", "x"]), 2)   # the old tool path
 
     def test_tool_lines(self):
         text = "\n".join([
@@ -641,9 +691,9 @@ class PortsMainTest(unittest.TestCase):
         L = self.log
         tools = {
             "nmap": f"echo \"nmap $*\" >> {L}\n"
-                    "out=; p=; for a; do [ \"$p\" = -oX ] && out=$a; p=$a; done\n"
-                    "case \" $* \" in *' -sn '*) printf '%s' '" + disc + "' > \"$out\";;\n"
-                    "  *) printf '%s' '" + ports + "' > \"$out\";; esac\n",
+                    "case \" $* \" in *' -oX - '*) ;; *) exit 9;; esac\n"
+                    "case \" $* \" in *' -sn '*) printf '%s' '" + disc + "';;\n"
+                    "  *) printf '%s' '" + ports + "';; esac\n",
             "nft": f"echo \"nft $*\" >> {L}\n"
                    f"[ \"$1\" = -f ] && cat >> {L}\n"
                    "echo 'chain enforce { reject }'\n",
@@ -658,8 +708,7 @@ class PortsMainTest(unittest.TestCase):
                            "case \" $* \" in *' -- '*) ;; *) exit 0;; esac\n"
                            "unit=; while [ \"$1\" != -- ]; do case $1 in --unit=*) "
                            "unit=${1#--unit=};; esac; shift; done; shift\n"
-                           f"case \" $* \" in *' --exec-when-go '*) mkdir -p "
-                           f"{d}/cg/system.slice/$unit.scope;; *) exit 0;; esac\n"
+                           f"mkdir -p {d}/cg/system.slice/$unit.service\n"
                            "exec \"$@\"\n",
             "systemctl": f"echo \"systemctl $*\" >> {L}\n"
                          "[ \"$1\" = is-enabled ] && echo enabled\nexit 0\n",
@@ -671,7 +720,8 @@ class PortsMainTest(unittest.TestCase):
                 f.write("#!/bin/sh\n" + body)
             os.chmod(path, 0o755)
         for name, text in (("route", ROUTES), ("arp", ARP), ("services", SERVICES),
-                           ("unit", "[Unit]\n")):
+                           ("unit", "[Service]\nExecStart=/bin/sh -c '/usr/bin/systemctl "
+                                    "stop \"lan-scan-nmap-*.service\"'\n")):
             with open(os.path.join(d, name), "w") as f:
                 f.write(text)
         self.lan = lan
@@ -717,7 +767,7 @@ class PortsMainTest(unittest.TestCase):
         i_safety = calls.index("systemd-run --quiet --unit=lan-scan-safety")
         i_allow = calls.index("mullvad lan set allow")
         i_cg = calls.index('add element inet hostfw lan_scan_cg { "system.slice/lan-scan-')
-        i_nmap = calls.index("\nnmap -sS -sU -p T:22,23,80,443,9999,U:53,161,1900")
+        i_nmap = calls.index("\nnmap --privileged -sS -sU -p T:22,23,80,443,9999,U:53,161,1900")
         i_flush = calls.index("nft flush set inet hostfw lan_scan4")
         i_block = calls.index("mullvad lan set block")
         self.assertTrue(i_safety < i_allow < i_cg < i_nmap < i_flush < i_block, calls)
@@ -774,6 +824,16 @@ class PortsMainTest(unittest.TestCase):
         self.assertFalse(os.path.exists(LS.KNOWN))
         self.assertFalse(os.path.exists(LS.SHARE))                  # nothing for sectop either
         self.assertEqual([n for n in os.listdir(LS.VAR) if n != LS.MARKER_NAME], [])
+
+    def test_old_restore_unit_refused(self):
+        """An installed lan-scan-restore.service that stops the old scopes only: no port
+        scan until hostfw.sh install put the new one there."""
+        with open(LS.RESTORE_UNIT_FILE, "w") as f:
+            f.write("ExecStart=/bin/sh -c '/usr/bin/systemctl stop \"lan-scan-*.scope\"'\n")
+        rc, text = self.run_main(["--ports"], [])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("or is an older version (sudo firewall/hostfw.sh install)", text)
+        self.assertNotIn("mullvad lan set", self.calls())
 
     def test_refusals(self):
         with open(LS.FIREWALL_CMD, "w") as f:

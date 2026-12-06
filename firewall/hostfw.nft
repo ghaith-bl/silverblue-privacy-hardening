@@ -110,7 +110,8 @@ table inet hostfw {
 	}
 
 	# LAN port / service scan (tools/lan-scan.py --ports): a short window for the scan's
-	# own transient scope (system.slice/lan-scan-<stamp>.scope, level 2) to the devices
+	# own nmap service (system.slice/lan-scan-nmap-<stamp>-ports.service, level 2;
+	# "scope" in the comments of the set and counter = that cgroup) to the devices
 	# found on this network; --router-tool: the same window for the router tool's slice
 	# (system-lanscantool.slice) to the router only. Both sets fill per run with a timeout
 	# (the window closes by itself), lan-scan.py and lan-scan-restore.service flush them.

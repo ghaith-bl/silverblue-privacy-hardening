@@ -58,15 +58,48 @@ scanned in one nmap process, in parallel.
   interface is neither a tunnel nor a bridge; a private subnet of /22 or smaller; an
   ARP entry for the router.
 - Port scans in addition: the uplink's firewalld zone is `drop` or `block`; the loaded
-  hostfw ruleset has the scan sets; `lan-scan-restore.service` is installed and enabled
-  (`sudo firewall/hostfw.sh install`); Mullvad's local network sharing setting is
-  readable.
+  hostfw ruleset has the scan sets; `lan-scan-restore.service` is installed, enabled
+  and the current version (it stops `lan-scan-nmap-*.service`; an older file stops the
+  scopes of earlier versions: `sudo firewall/hostfw.sh install`); Mullvad's local
+  network sharing setting is readable.
 
 ## 5. Method
 
+### 5.0 nmap without root (least privilege)
+
+nmap parses answers from devices that may be hostile, so a flaw in its parsers must
+not give root (CWE-250; audit 2026-12-05). The tool itself runs as root (it changes
+hostfw and Mullvad for a scan), nmap does not: every nmap run is a transient systemd
+service of its own, `lan-scan-nmap-<stamp>-arp.service` (discovery) or
+`-ports.service` (port scan), started with `systemd-run --pipe --wait`:
+
+- `DynamicUser=yes`: a throwaway user that exists only while the service runs.
+- `AmbientCapabilities=` and `CapabilityBoundingSet=` `CAP_NET_RAW CAP_NET_ADMIN`
+  only: raw sockets for ARP, SYN, UDP and OS probes; nmap runs with `--privileged`.
+- `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+  `PrivateDevices=yes`, the kernel / cgroup / clock / hostname protections,
+  `ProtectProc=invisible`, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`,
+  `LockPersonality=yes`, `SystemCallFilter=@system-service`,
+  `RestrictAddressFamilies=AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_UNIX`.
+- `IPAddressDeny=any` + `IPAddressAllow=<subnet>`: IP only to the scanned subnet (ARP
+  is not IP and is not affected); `RuntimeMaxSec`: the scan's time limit + 60 s.
+- No writable path: nmap writes its XML to stdout (`-oX -`, which also turns its
+  screen output with MACs off). With `--pipe` the service gets the tool's descriptors:
+  stdout is a root-only file the tool opened.
+- Started through `python3 -I -B -c <wrapper>`: the wrapper waits for `go` on stdin
+  (port scan: until the hostfw window is open), then becomes `/usr/bin/nmap` (no
+  other path). systemd runs python (`bin_t`) as `unconfined_service_t`, which executes
+  nmap without an SELinux domain change; a change would be refused under
+  `NoNewPrivileges` (as `hostfw-noscope.service`; the shell of
+  `lan-scan-restore.service` runs as `initrc_t` and does transition, see its comment).
+  No `MemoryDenyWriteExecute`: nmap's PCRE2 may use its JIT for `-sV`.
+- While nmap runs, the tool prints its user id and capabilities (`/proc/<pid>/status`
+  of the service's main process), e.g. `nmap runs as uid 6xxxx, capabilities
+  net_admin net_raw`.
+
 ### 5.1 Discovery
 
-`nmap -sn -PR -n -e <uplink> --max-retries 2 <subnet>`: an ARP ping. ARP is not IP, so
+`nmap --privileged -sn -PR -n -e <uplink> --max-retries 2 -oX - <subnet>`: an ARP ping. ARP is not IP, so
 neither hostfw nor Mullvad's kill switch (both nftables `inet` tables) is involved and
 nothing is opened. Report per device: address, `router` / `this laptop`, maker from the
 MAC prefix or `random MAC` (locally administered bit), `first scan` / `known since` /
@@ -77,9 +110,10 @@ MAC prefix or `random MAC` (locally administered bit), `first scan` / `known sin
 Both host firewalls block the LAN by design, so the scan needs a window. The window is
 bound to the scan itself rather than to the whole system:
 
-1. nmap is started in its own transient systemd scope,
-   `system.slice/lan-scan-<stamp>.scope`, and waits until the window is open.
-2. hostfw: the scope's cgroup goes into set `lan_scan_cg`, the device addresses into set
+1. nmap is started as its own transient service (5.0),
+   `system.slice/lan-scan-nmap-<stamp>-ports.service`, and waits until the window is
+   open.
+2. hostfw: the service's cgroup goes into set `lan_scan_cg`, the device addresses into set
    `lan_scan4`, both with a timeout equal to the window. Rule `out_lan_scan` accepts
    (and logs, `HFW-OUT-LAN-SCAN`) only packets from that cgroup to those addresses; it
    sits before the never-leave rules because a scan probes DNS, NetBIOS and SMB on
@@ -235,3 +269,6 @@ configuration (passwords, access lists, firmware age).
 - Mullvad: "Response to TunnelCrack vulnerability disclosure" (2023-08-09), local
   network sharing allows only private address ranges.
 - nftables wiki: sets with timeouts; `socket cgroupv2` matching.
+- systemd.exec(5), systemd.resource-control(5), systemd-run(1): `DynamicUser=`,
+  capabilities, sandboxing, `IPAddressAllow=`, `--pipe`.
+- MITRE CWE-250, Execution with Unnecessary Privileges.
