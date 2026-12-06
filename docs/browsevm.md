@@ -482,7 +482,8 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 - `--if-newer` (with `--if-older`): a base younger than N days is still rebuilt when a
   repository has a newer browser. `browsevm-version.py newest` reads, for each browser,
   what dnf reads: the repo file (the kickstart's URL), `repodata/repomd.xml`, the primary
-  list (its sha256 from `repomd.xml` checked); https only, redirects too; size limits
+  list (its sha256 from `repomd.xml` checked; gzip, xz, bz2 or zstd: Mullvad's is zstd,
+  read with Python 3.14's `compression.zstd`); https only, redirects too; size limits
   (64 MiB download, 512 MiB unpacked). About 1-3 MB a day through the tunnel. It runs as
   nobody (`setpriv`: no capabilities, no new privileges, no groups, empty environment;
   the program on stdin, so no file access). The answer only decides when to build: a

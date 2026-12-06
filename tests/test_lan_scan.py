@@ -149,6 +149,18 @@ class NetworkTest(unittest.TestCase):
         with open(ROOT + "/tools/lan-scan.py") as f:
             self.assertNotIn("--scope", f.read())
 
+    def test_no_tmp_file_for_the_service(self):
+        """Files handed to nmap's service (--pipe: stdout, stderr) never come from /tmp:
+        systemd may not use them (SELinux user_tmp_t) and drops off D-Bus (host
+        2026-12-06). stderr and the "this time only" directory: work_dir() in /run."""
+        with open(os.path.join(ROOT, "tools", "lan-scan.py")) as f:
+            text = f.read()
+        body = text[text.index("def run_service("):text.index("\ndef _say_err(")]
+        self.assertIn("tempfile.TemporaryFile(dir=work_dir())", body)
+        self.assertNotIn("TemporaryFile()", body)
+        self.assertIn('tempfile.mkdtemp(prefix="once-", dir=work_dir())', text)
+        self.assertNotIn('mkdtemp(prefix="lan-scan-")', text)
+
     def test_go_wrapper(self):
         """Inside the service: only the nmap path, only after "go"; nmap's stdin is
         /dev/null."""
@@ -276,12 +288,13 @@ class MainTest(unittest.TestCase):
             f.write(ARP)
         old = {k: getattr(LS, k) for k in ("ROUTE", "ARP", "NMAP", "NFT", "MULLVAD", "ETC",
                                            "KEY", "KNOWN", "VAR", "ask", "SYSTEMD_RUN",
-                                           "SYSTEMCTL", "CGROOT", "PYTHON")}
+                                           "SYSTEMCTL", "CGROOT", "PYTHON", "RUN_DIR")}
         self.addCleanup(lambda: [setattr(LS, k, v) for k, v in old.items()])
         LS.ROUTE, LS.ARP = os.path.join(d, "route"), os.path.join(d, "arp")
         LS.NMAP, LS.NFT, LS.MULLVAD = (os.path.join(d, n) for n in ("nmap", "nft", "mullvad"))
         LS.SYSTEMD_RUN, LS.SYSTEMCTL = os.path.join(d, "systemd-run"), os.path.join(d, "systemctl")
         LS.CGROOT, LS.PYTHON = os.path.join(d, "cg"), sys.executable
+        LS.RUN_DIR = os.path.join(d, "run")
         LS.ETC = os.path.join(d, "etc")
         LS.KEY, LS.KNOWN, LS.VAR = LS.ETC + "/k", LS.ETC + "/known", os.path.join(d, "var")
         for answer in ("2", "1", "1"):

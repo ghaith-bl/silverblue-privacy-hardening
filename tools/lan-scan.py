@@ -421,6 +421,18 @@ def nmap_identity(unit: str) -> str:
         return ""
 
 
+def work_dir() -> str:
+    """Root 0700 dir in /run for the files handed to nmap's service: never /tmp. systemd
+    (init_t) may not use a file root made in /tmp from the admin's sudo (user_tmp_t): the
+    kernel drops the descriptor from the D-Bus message, systemd then drops off the bus
+    ("Got disconnect on API bus", host 2026-12-06, admin 117 / 118: AVC init_t write
+    user_tmp_t). /run (var_run_t) and /var/lib (var_lib_t) work."""
+    own_dir(RUN_DIR)
+    d = os.path.join(RUN_DIR, "work")
+    private_dir(d)
+    return d
+
+
 def run_service(argv: list, unit: str, subnet, xml_path: str, timeout: int,
                 every: int = 15, opened=None) -> int:
     """nmap (argv) in its service <unit>: start, wait for the cgroup, opened(cg_rel) (the
@@ -428,7 +440,8 @@ def run_service(argv: list, unit: str, subnet, xml_path: str, timeout: int,
     killed after `timeout` s). XML -> xml_path (root 0600). nmap's stderr: 5 lines,
     MACs masked."""
     cg_rel = f"system.slice/{unit}.service"
-    err_f = tempfile.TemporaryFile()       # not a pipe: a chatty nmap cannot block on it
+    # not a pipe: a chatty nmap cannot block on it; not in /tmp: work_dir()
+    err_f = tempfile.TemporaryFile(dir=work_dir())
     fd = os.open(xml_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
         p = subprocess.Popen(service_argv(unit, subnet, timeout, argv),
@@ -1409,7 +1422,7 @@ def main(argv=None) -> int:
         os.makedirs(d, mode=0o700, exist_ok=True)
         os.chmod(VAR, 0o700)
     else:
-        d = tempfile.mkdtemp(prefix="lan-scan-")       # this time only: removed below
+        d = tempfile.mkdtemp(prefix="once-", dir=work_dir())   # this time only: removed below
     try:
         return _run(mode, addr, d, keep_files, key, dev, gw, subnet, today, lan_state, gw_mac)
     finally:

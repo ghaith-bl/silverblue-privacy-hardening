@@ -85,7 +85,11 @@ service of its own, `lan-scan-nmap-<stamp>-arp.service` (discovery) or
   is not IP and is not affected); `RuntimeMaxSec`: the scan's time limit + 60 s.
 - No writable path: nmap writes its XML to stdout (`-oX -`, which also turns its
   screen output with MACs off). With `--pipe` the service gets the tool's descriptors:
-  stdout is a root-only file the tool opened.
+  stdout is a root-only file the tool opened. Every file handed over (stdout, stderr,
+  the "this time only" directory) is in `/run/lan-scan/work` (root 0700), never in
+  `/tmp`: systemd (`init_t`) may not use a file root made in `/tmp` from the admin's
+  sudo (`user_tmp_t`); the kernel drops it from the D-Bus message and systemd drops off
+  the bus (host 2026-12-06).
 - Started through `python3 -I -B -c <wrapper>`: the wrapper waits for `go` on stdin
   (port scan: until the hostfw window is open), then becomes `/usr/bin/nmap` (no
   other path). systemd runs python (`bin_t`) as `unconfined_service_t`, which executes

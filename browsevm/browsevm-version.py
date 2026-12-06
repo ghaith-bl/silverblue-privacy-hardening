@@ -200,8 +200,26 @@ def primary_location(repomd: bytes) -> tuple:
     raise CheckError("repomd.xml: no primary list")
 
 
+def _zstd():
+    """Python 3.14's compression.zstd (PEP 784), None before 3.14."""
+    try:
+        from compression import zstd
+    except ImportError:
+        return None
+    return zstd
+
+
 def unpack(href: str, data: bytes) -> bytes:
-    if href.endswith(".gz"):
+    """Mullvad's repository lists are zstd (host 2026-12-06), Brave's gzip."""
+    errors = (OSError, EOFError, lzma.LZMAError, ValueError)
+    if href.endswith(".zst"):
+        zstd = _zstd()
+        if zstd is None:
+            raise CheckError(f"primary list is zstd, needs Python 3.14 (compression.zstd): "
+                             f"{clean(href)}")
+        d = zstd.ZstdFile(io.BytesIO(data))
+        errors = errors + (zstd.ZstdError,)
+    elif href.endswith(".gz"):
         d = gzip.GzipFile(fileobj=io.BytesIO(data))
     elif href.endswith(".xz"):
         d = lzma.LZMAFile(io.BytesIO(data))
@@ -213,7 +231,7 @@ def unpack(href: str, data: bytes) -> bytes:
         raise CheckError(f"primary list compression not supported: {clean(href)}")
     try:
         out = d.read(UNPACKED_MAX + 1)
-    except (OSError, EOFError, lzma.LZMAError) as e:
+    except errors as e:
         raise CheckError(f"primary list: {clean(e)}") from None
     if len(out) > UNPACKED_MAX:
         raise CheckError(f"primary list: more than {UNPACKED_MAX} bytes unpacked")

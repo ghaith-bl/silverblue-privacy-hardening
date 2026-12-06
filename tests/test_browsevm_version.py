@@ -218,9 +218,27 @@ class RepoTest(unittest.TestCase):
         with self.assertRaises(BV.CheckError):
             BV.unpack("p.xml.gz", gzip.compress(b"x" * 5000))           # gzip bomb
         self.assertEqual(BV.unpack("p.xml.gz", gzip.compress(b"x" * 10)), b"x" * 10)
-        for bad in ("p.xml.zst", "p.sqlite.bz2x"):
-            with self.assertRaises(BV.CheckError):
-                BV.unpack(bad, b"x")
+        with self.assertRaises(BV.CheckError):
+            BV.unpack("p.sqlite.bz2x", b"x")
+
+    def test_zstd(self):
+        """Mullvad's lists are zstd (host 2026-12-06): Python 3.14 reads them; before
+        3.14 the check says why it cannot."""
+        zstd = BV._zstd()
+        if zstd is None:
+            with self.assertRaises(BV.CheckError) as cm:
+                BV.unpack("p.xml.zst", b"x")
+            self.assertIn("needs Python 3.14", str(cm.exception))
+            return
+        raw = primary(MULLVAD)
+        self.assertEqual(BV.unpack("r/p-primary.xml.zst", zstd.compress(raw)), raw)
+        with self.assertRaises(BV.CheckError):
+            BV.unpack("p.xml.zst", b"not zstd")
+        old = BV.UNPACKED_MAX
+        self.addCleanup(setattr, BV, "UNPACKED_MAX", old)
+        BV.UNPACKED_MAX = 1000
+        with self.assertRaises(BV.CheckError):
+            BV.unpack("p.xml.zst", zstd.compress(b"x" * 5000))
         with self.assertRaises(BV.CheckError):
             BV.unpack("p.xml.gz", b"not gzip")
 
