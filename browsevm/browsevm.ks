@@ -177,6 +177,9 @@ rm -f /tmp/brave-install.log
 # Tor windows), Shields aggressive, no extension at all, no sign-in / sync / passwords /
 # autofill. "Safer" for Brave: JavaScript JIT and V8's optimizers off on every site
 # (DefaultJavaScriptJitSetting, DefaultJavaScriptOptimizerSetting = 2), HTTPS only.
+# No downloads at all (DownloadRestrictions 3: no drive-by file to run later), and every
+# start opens a new tab page (RestoreOnStartup 5): a page that crashed the browser is not
+# opened again by itself.
 mkdir -p /etc/brave/policies/managed
 cat > /etc/brave/policies/managed/browsevm.json <<'POLICY'
 {
@@ -256,11 +259,36 @@ cat > /etc/brave/policies/managed/browsevm.json <<'POLICY'
   "TranslateEnabled": false,
   "RemoteDebuggingAllowed": false,
   "DefaultBrowserSettingEnabled": false,
+  "DownloadRestrictions": 3,
+  "RestoreOnStartup": 5,
   "ExtensionInstallBlocklist": ["*"]
 }
 POLICY
 chmod 0644 /etc/brave/policies/managed/browsevm.json
-say "brave policies $(grep -c '^  "' /etc/brave/policies/managed/browsevm.json) keys, JIT $(sed -n 's/.*"DefaultJavaScriptJitSetting": *\([0-9]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json) (2 = off), Web Discovery $(sed -n 's/.*"BraveWebDiscoveryEnabled": *\([a-z]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json)"
+say "brave policies $(grep -c '^  "' /etc/brave/policies/managed/browsevm.json) keys, JIT $(sed -n 's/.*"DefaultJavaScriptJitSetting": *\([0-9]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json) (2 = off), Web Discovery $(sed -n 's/.*"BraveWebDiscoveryEnabled": *\([a-z]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json), downloads $(sed -n 's/.*"DownloadRestrictions": *\([0-9]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json) (3 = none)"
+
+# Brave's extra filter lists, from its own catalog (delivered as Brave components, like
+# Shields' default lists; no extension, no list URL of ours). No enterprise policy
+# exists for them: the browser's Local State says which lists are on (brave-core
+# prefs::kAdBlockRegionalFilters = brave.ad_block.regional_filters, {<list uuid>:
+# {"enabled": true}}). UUIDs from brave/adblock-resources filter_lists/list_catalog.json
+# (2026-12-07): annoyances, tracking URLs, Arabic sites, social media, newsletter popups.
+# Every start = this file in a fresh data directory: the lists come through the tunnel
+# from Brave's component server at each start.
+BD=/home/web/.browsevm/brave
+install -d -m 0700 -o web -g web /home/web/.browsevm "$BD"
+cat > "$BD/Local State" <<'LOCALSTATE'
+{"brave": {"ad_block": {"regional_filters": {
+  "67E792D4-AE03-4D1A-9EDE-80E01C81F9B8": {"enabled": true},
+  "E2FA7D98-0BD5-493E-8AF4-950604ADE9CB": {"enabled": true},
+  "9FCEECEC-52B4-4487-8E57-8781E82C91D0": {"enabled": true},
+  "7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD": {"enabled": true},
+  "690FF3B4-8B6B-4709-8505-FEC6643D7BD9": {"enabled": true}
+}}}}
+LOCALSTATE
+chown web:web "$BD/Local State"
+chmod 0600 "$BD/Local State"
+say "brave filter lists on in Local State: $(grep -c '"enabled": true' "$BD/Local State")"
 
 # guest kernel settings (the kernel arguments are on the bootloader line above). User
 # namespaces stay: both browsers' sandboxes need them.
@@ -285,6 +313,9 @@ say "guest sysctl file $(grep -c '^[a-z]' /etc/sysctl.d/90-browsevm.conf) keys"
 # the display for itself), NoNewPrivileges (no setuid / file capability gain for
 # anything the browser starts: sudo, su, pkexec are dead ends), the browser of this start
 # from browsevm-select as an environment file (read by systemd, not by the confined user).
+# Crash loop: 5 starts in 5 minutes, then the VM powers off (the window closes). A page
+# that crashes the browser to retry an unreliable exploit gets a few tries, not endless
+# ones. Never without browsevm-sebool (below): the kiosk user may not run files it wrote.
 cat > /etc/systemd/system/cage@.service <<'UNIT'
 [Unit]
 Description=Cage Wayland kiosk on %I
@@ -295,6 +326,11 @@ Wants=dbus.socket systemd-logind.service
 After=dbus.socket systemd-logind.service
 Conflicts=getty@%i.service kmsconvt@%i.service
 After=getty@%i.service kmsconvt@%i.service
+Requires=browsevm-sebool.service
+After=browsevm-sebool.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+StartLimitAction=poweroff
 
 [Service]
 Type=simple
@@ -416,6 +452,23 @@ session        required        pam_unix.so
 session        required        pam_selinux.so open
 session        required        pam_systemd.so
 PAM
+# user_t may not run files from its home or /tmp (user_exec_content off: SELinux W^X for
+# what the browser writes, e.g. a stage-2 payload). Set at every boot before cage (the
+# boolean is runtime state; the policy store in the image is not touched).
+cat > /etc/systemd/system/browsevm-sebool.service <<'UNIT'
+[Unit]
+Description=browsevm: the kiosk user may not run files from its home or /tmp (SELinux)
+Before=cage@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/setsebool user_exec_content off
+
+[Install]
+WantedBy=graphical.target
+UNIT
+systemctl enable browsevm-sebool.service >/dev/null 2>&1
 usermod -Z user_u web 2>/tmp/seuser.log || semanage login -a -s user_u web 2>>/tmp/seuser.log || true
 su=$(awk -F: '$1 == "web" { print $2 }' /etc/selinux/targeted/seusers 2>/dev/null)
 if [ "$su" = user_u ]; then say "seuser web user_u"
@@ -458,12 +511,31 @@ for _ in $(seq 30); do
 done
 sleep 20
 B=$(cat /run/browsevm-browser 2>/dev/null)
+# Brave's filter list components: <id> = the component's directory in the data directory
+# (name of the list in the report : its catalog UUID : component id); downloaded after the
+# start, so wait up to 90 s for all of them
+AB="default:-:iodkpdagapdfkphljnddpjlldadblomo
+annoyances:67E792D4-AE03-4D1A-9EDE-80E01C81F9B8:omoaeaghhgmiojkeaemjkpkmelmalbgo
+tracking-urls:E2FA7D98-0BD5-493E-8AF4-950604ADE9CB:acjngemejiflkehbcbomjgkbfhjlgioh
+arabic:9FCEECEC-52B4-4487-8E57-8781E82C91D0:mpgdjfnjjmglioiflfioiappfbdbkeno
+social:7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD:nbkknaieglghmocpollinelcggiehfco
+newsletter:690FF3B4-8B6B-4709-8505-FEC6643D7BD9:kdddfellohomdnfkdhombbddhojklibj"
+BD=/home/web/.browsevm/brave
+if [ "$B" = brave ]; then
+  for _ in $(seq 18); do
+    miss=0
+    for e in $AB; do [ -d "$BD/${e##*:}" ] || miss=1; done
+    [ "$miss" = 0 ] && break
+    sleep 5
+  done
+fi
 {
   echo "BROWSEVM-REPORT begin"
   echo "BROWSER ${B:-none} (chosen by the host)"
   echo "-- cage unit"
   systemctl show cage@tty1.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus | tr '\n' ' '
   echo
+  echo "CAGE-LIMIT $(systemctl show cage@tty1.service -p StartLimitBurst -p StartLimitIntervalUSec -p StartLimitAction | tr '\n' ' ')"
   journalctl -b -u cage@tty1.service --no-pager -o cat -n 40 | cut -c1-200
   echo "-- processes of web: name, SELinux label, no_new_privs"
   for p in $(pgrep -u web -x cage) $(pgrep -u web -o -f "$BP"); do
@@ -485,6 +557,7 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
   echo "kiosk id -Z: $(cat "$S/context" 2>/dev/null || echo none)"
   getsebool user_exec_content deny_execmem 2>/dev/null | tr '\n' ' '
   echo
+  echo "SEBOOL $(getsebool user_exec_content 2>/dev/null | tr -s ' ') (unit browsevm-sebool $(systemctl is-active browsevm-sebool.service))"
   echo "processes of web (label, pid, name):"
   ps -u web -o label=,pid=,comm= | sort -k3 | cut -c1-110
   for x in Xwayland cage; do
@@ -505,10 +578,40 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
   [ -n "$p" ] && echo "browser command: $(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-200)"
   f=/etc/brave/policies/managed/browsevm.json
   echo "policies: $(grep -c '^  "' "$f" 2>/dev/null) keys in $f"
-  grep -E '"(DefaultJavaScriptJitSetting|DefaultJavaScriptOptimizerSetting|BraveWebDiscoveryEnabled|BraveP3AEnabled|BraveStatsPingEnabled|MetricsReportingEnabled|WebRtcIPHandling)"' "$f" | tr -d ' ,'
-  ls /home/web/.browsevm/brave 2>/dev/null | head -n 12 | tr '\n' ' '
+  grep -E '"(DefaultJavaScriptJitSetting|DefaultJavaScriptOptimizerSetting|BraveWebDiscoveryEnabled|BraveP3AEnabled|BraveStatsPingEnabled|MetricsReportingEnabled|WebRtcIPHandling|DownloadRestrictions|RestoreOnStartup)"' "$f" | tr -d ' ,'
+  ls "$BD" 2>/dev/null | head -n 12 | tr '\n' ' '
   echo
-  [ -d /home/web/.browsevm/brave/Default ] && echo "BRAVE-PROFILE present" || echo "BRAVE-PROFILE missing"
+  [ -d "$BD/Default" ] && echo "BRAVE-PROFILE present" || echo "BRAVE-PROFILE missing"
+  echo "-- Brave filter lists: Local State (brave.ad_block.regional_filters) + list components"
+  ls_f="$BD/Local State"
+  for e in $AB; do
+    n=${e%%:*}; r=${e#*:}; u=${r%%:*}; c=${r#*:}
+    if [ "$u" = - ]; then
+      st=catalog-default
+    else
+      st=$(grep -o "\"$u\": *{\"enabled\": *[a-z]*}" "$ls_f" 2>/dev/null | grep -o 'true\|false' | head -n 1)
+    fi
+    v=$(ls -1 "$BD/$c" 2>/dev/null | sort -V | tail -n 1)
+    echo "ADBLOCK $n enabled ${st:-missing} component ${v:-none}"
+  done
+  # the main exploit mitigations of every renderer (the processes that run the pages):
+  # V8 JIT off (--jitless in --js-flags, from DefaultJavaScriptJitSetting 2), seccomp-bpf
+  # filter (Seccomp 2), own pid namespace (NSpid depth >= 1), no_new_privs
+  echo "-- Brave renderers"
+  nr=0; nj=0; nsc=0; npn=0
+  for p in $(pgrep -u web -f -- '--type=renderer'); do
+    [ -r "/proc/$p/status" ] || continue
+    nr=$((nr + 1))
+    jf=$(tr '\0' '\n' < "/proc/$p/cmdline" | sed -n 's/^--js-flags=//p' | head -n 1)
+    sc=$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$p/status")
+    d=$(awk '/^NSpid:/ { print NF - 2 }' "/proc/$p/status")
+    nn=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' "/proc/$p/status")
+    case " ${jf//,/ } " in *" --jitless "*) j=yes; nj=$((nj + 1)) ;; *) j=no ;; esac
+    [ "$sc" = 2 ] && nsc=$((nsc + 1))
+    [ "${d:-0}" -ge 1 ] 2>/dev/null && npn=$((npn + 1))
+    echo "RENDERER pid $p jitless $j seccomp ${sc:-?} pidns-depth ${d:-?} nnp ${nn:-?} js-flags ${jf:-none}" | cut -c1-200
+  done
+  echo "RENDERERS $nr jitless $nj seccomp2 $nsc own-pidns $npn"
   else
   echo "-- security level (kiosk profile $P)"
   echo "first start (headless): $(cat "$S/warm" 2>/dev/null || echo none) s, ended by $(cat "$S/warm-end" 2>/dev/null || echo -)"
@@ -522,8 +625,17 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
   echo "-- Mullvad extension permissions (preset)"
   echo "extension-preferences.json: $([ -e "$P/extension-preferences.json" ] && echo "still there" || echo "taken over (gone)")"
   fi
+  echo "-- guest kernel (sysctl file, kernel command line)"
+  for k in kernel.io_uring_disabled kernel.unprivileged_bpf_disabled vm.unprivileged_userfaultfd \
+           kernel.kptr_restrict kernel.dmesg_restrict kernel.kexec_load_disabled kernel.yama.ptrace_scope \
+           kernel.sysrq dev.tty.ldisc_autoload; do
+    echo "SYSCTL $k $(sysctl -n "$k" 2>/dev/null || echo missing)"
+  done
+  echo "CMDLINE $(cat /proc/cmdline)" | cut -c1-400
   echo "-- network"
   ip -br addr | cut -c1-110
+  if [ -d /proc/sys/net/ipv6 ]; then echo "IPV6 on: $(ip -6 -br addr | tr '\n' ' ')"; else echo "IPV6 off"; fi
+  echo "FIREWALLD $(systemctl is-active firewalld) zone $(firewall-cmd --get-default-zone 2>/dev/null || echo none)"
   echo "-- sound cards"
   cat /proc/asound/cards
   echo "-- errors of this boot"
@@ -549,6 +661,10 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
     done
     mip=$(getent ahostsv4 am.i.mullvad.net | awk 'NR == 1 { print $1 }')
     echo "PROBE internet address of am.i.mullvad.net: ${mip:-none}"
+    # DNS rebinding: a public name whose answer is a private address (the one its name
+    # spells) must get no address (the bridge's dnsmasq: stop-dns-rebind)
+    rb=$(getent ahostsv4 10-0-0-1.sslip.io | awk 'NR == 1 { print $1 }')
+    echo "PROBE rebind 10-0-0-1.sslip.io: ${rb:-none}"
     for n in $(seq "${BROWSEVM_PROBE_ROUNDS:-30}"); do
       st=$(date +%s)
       a=fail
@@ -629,6 +745,7 @@ say "cage unit $(systemctl is-enabled cage@tty1.service)"
 say "consoles kmsconvt@ $(systemctl is-enabled kmsconvt@tty1.service 2>&1 | tail -n 1), getty@ $(systemctl is-enabled getty@tty1.service 2>&1 | tail -n 1), serial-getty@ $(systemctl is-enabled serial-getty@ttyS0.service 2>&1 | tail -n 1)"
 say "report unit $(systemctl is-enabled browsevm-report.service 2>&1 | tail -n 1), browser select unit $(systemctl is-enabled browsevm-select.service 2>&1 | tail -n 1)"
 say "kiosk script $(test -x /usr/local/bin/browsevm-kiosk && echo present || echo MISSING)"
+say "sebool unit $(systemctl is-enabled browsevm-sebool.service 2>&1 | tail -n 1), cage start limit $(sed -n 's/^StartLimit\(Burst\|Action\)=//p' /etc/systemd/system/cage@.service | tr '\n' ' ')"
 say "kernel args $(sed -n 's/^options //p' /boot/loader/entries/*.conf 2>/dev/null | head -n 1 | tr ' ' '\n' | grep -E '^(slab_nomerge|init_on_alloc|init_on_free|page_alloc|randomize_kstack|debugfs|ipv6|systemd\.tty)' | tr '\n' ' ')"
 say "release $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 say "post done"

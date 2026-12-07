@@ -22,3 +22,7 @@ ipv4  *  169\.254\.0\.0
 ipv4  tests/*ids*  192\.168\.12[23]\.\d{1,3}
 # made-up LAN of tests/test_lan_scan.py (tools/lan-scan.py)
 ipv4  tests/test_lan_scan.py  10\.9\.\d{1,3}\.\d{1,3}
+
+# Brave filter list ids of its public catalog (brave/adblock-resources list_catalog.json),
+# the same in every Brave: the extra lists browsevm turns on in Brave's Local State
+uuid  *  (67E792D4-AE03-4D1A-9EDE-80E01C81F9B8|E2FA7D98-0BD5-493E-8AF4-950604ADE9CB|9FCEECEC-52B4-4487-8E57-8781E82C91D0|7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD|690FF3B4-8B6B-4709-8505-FEC6643D7BD9)

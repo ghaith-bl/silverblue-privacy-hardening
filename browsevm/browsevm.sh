@@ -18,7 +18,7 @@
 # signature checked by dnf against a key whose fingerprint is pinned in the kickstart: a
 # key not pinned = nothing of that vendor installed = build not good). Mullvad Browser
 # is left as shipped (one look for everybody who uses it) except its security level;
-# Brave gets managed policies.
+# Brave gets managed policies and its extra filter lists (Local State).
 # The base image is never booted for browsing: the VM runs on a throwaway
 # overlay.
 # --iso: installer (kernel, initrd, stage2) from a local Fedora Everything netinst ISO
