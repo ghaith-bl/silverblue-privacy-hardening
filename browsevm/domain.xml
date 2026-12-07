@@ -1,6 +1,8 @@
 <!--
   browsevm: domain of the throwaway browsing VM (docs/browsevm.md).
-  "browsevm.sh install" fills @RUNIMG@, @NET@, @SOCK@ and defines it (qemu:///system).
+  "browsevm.sh install" fills @RUNIMG@, @NET@, @SOCK@, @CPUSET@ and keeps it as
+  /etc/browsevm/domain.xml; browsevm-ctl starts every session as a transient domain from
+  it (qemu:///system): libvirt keeps no definition that could change between sessions.
 
   disk     a qcow2 overlay on the base image, made new by browsevm-ctl at every start
            on a tmpfs (RAM only) that is unmounted at stop: every start is clean and a
@@ -29,9 +31,10 @@
   memory   nosharepages: the guest's RAM is never merged with another VM's (KSM).
   net      virtio-net inside QEMU (driver qemu), not the host kernel's vhost-net: what the
            guest puts on its network queues is read inside QEMU's sandbox (svirt, seccomp).
-  browser  SMBIOS OEM string "browsevm-browser mullvad|brave": browsevm-ctl sets it at
-           every start (from the unit instance browsevm@<browser>.service), the guest
-           reads it before its kiosk starts. One-way, from the host's own definition.
+  browser  SMBIOS OEM string "browsevm-browser mullvad|brave": browsevm-ctl sets it in
+           the transient domain of each start (from the unit instance
+           browsevm@<browser>.service), the guest reads it before its kiosk starts.
+           One-way, from the host's own file.
 -->
 <domain type='kvm'>
   <name>browsevm</name>

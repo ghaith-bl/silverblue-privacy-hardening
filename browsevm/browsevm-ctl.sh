@@ -6,17 +6,23 @@
 # browsevm@<browser>.service only: the daily user starts / stops those units (polkit
 # rule) and never talks to libvirt itself (libvirt access = root).
 #
-#   browsevm-ctl start <mullvad|brave>
-#                        the browser into the domain's SMBIOS OEM string (the guest's
-#                        kiosk runs that one), a tmpfs for the VM's disk, new empty
-#                        overlay on the base image in it, network "browse" up,
-#                        /run/browsevm for the SPICE socket, virsh start, socket handed
-#                        to the viewing user (group, 0660, the VM's MCS pair). Refused
-#                        while the base image is being rebuilt (browsevm.sh build /
-#                        update hold BUILD_LOCK).
-#   browsevm-ctl stop    virsh shutdown, destroy after STOP_SECS, tmpfs unmounted (the
-#                        overlay with it), base image back to root 0600 + its file
-#                        context, network down, /run/browsevm removed
+#   browsevm-ctl start <mullvad|brave> [<domain xml>]
+#                        a transient domain from /etc/browsevm/domain.xml (or the given
+#                        file: browsevm.sh report only; root's, not writable by others)
+#                        with the browser in its SMBIOS OEM string (the guest's kiosk
+#                        runs that one), a tmpfs for the VM's disk, new empty overlay on
+#                        the base image in it, network "browse" up, /run/browsevm for the
+#                        SPICE socket, virsh create, socket handed to the viewing user
+#                        (group, 0660, the VM's MCS pair). Refused while the base image
+#                        is being rebuilt (browsevm.sh build / update hold BUILD_LOCK).
+#   browsevm-ctl stop    virsh shutdown, destroy after STOP_SECS (the transient domain is
+#                        gone then), tmpfs unmounted (the overlay with it), base image back
+#                        to root 0600 + its file context, network down, /run/browsevm
+#                        removed
+#
+# Transient: libvirt keeps no definition of this VM (/etc/libvirt/qemu/browsevm.xml).
+# Before 2026-12-07 every start re-defined it to set the browser, and AIDE reported that
+# file as changed after each session; now a change there is a real alarm.
 #
 # The base image is never the VM's disk: it is the backing file of the overlay, which
 # libvirt labels virt_content_t (read-only for every VM process). Whatever a session
@@ -35,6 +41,8 @@ RUN_SIZE=2g                              # most a session can write (RAM, only w
 RUN=/run/browsevm
 SOCK=$RUN/spice.sock
 VIEW_USER_FILE=/etc/browsevm/view-user   # one line: the user who may view (written by install)
+XML=/etc/browsevm/domain.xml             # the domain every start is made from (written by install)
+XML_UID=0                                # its owner (root); tests set their own
 QEMU_USER=qemu                           # user of the QEMU process (qemu.conf default)
 SOCK_TYPE=qemu_var_run_t                 # svirt_t may create a socket in a dir of this type
 SOCK_WAIT=30                             # x 0.5 s
@@ -42,6 +50,8 @@ STOP_SECS=20
 BUILD_LOCK=/run/browsevm-build.lock      # held by browsevm.sh build / update (same path there)
 BROWSERS=(mullvad brave)
 V=(virsh -q -c qemu:///system)
+TMPX=""                                  # the transient domain's file while a start runs
+trap '[[ -n $TMPX ]] && rm -f -- "$TMPX"' EXIT
 
 say() { printf 'browsevm-ctl: %s\n' "$*"; }
 die() { printf 'browsevm-ctl: %s\n' "$*" >&2; exit 1; }
@@ -165,18 +175,21 @@ down() {
   base_at_rest
 }
 
-# the browser of the next start: the domain's own OEM string, changed in its persistent
-# definition (whatever else that definition holds stays, a report run's serial port too)
-set_browser() {
-  local b=$1 x
-  x=$(mktemp) || return 1
-  if ! "${V[@]}" dumpxml --inactive "$DOM" > "$x" ||
-     ! grep "<entry>browsevm-browser [a-z]*</entry>" "$x" >/dev/null; then
-    rm -f "$x"; say "the domain has no browser entry: browsevm.sh install"; return 1
+# make_xml <browser> <source xml> <out>: the source with the browser in its OEM string.
+# The source is opened once and checked through that fd (a regular file, root's, not
+# writable by group / others), then read from the same fd: no path swap in between.
+make_xml() {
+  local b=$1 src=$2 out=$3 st
+  [[ $src == /* && ! -L $src ]] || { say "$src: not an absolute path to a file"; return 1; }
+  exec 6< "$src" || { say "$src: cannot open"; return 1; }
+  st=$(stat -L -c '%u %a %F' /proc/self/fd/6 2>/dev/null)
+  if [[ ! $st =~ ^$XML_UID\ [0-7]*[0145][0145]\ regular ]]; then
+    exec 6<&-; say "$src: not a regular file of root's, unwritable by others ($st)"; return 1
   fi
-  sed -i "s|<entry>browsevm-browser [a-z]*</entry>|<entry>browsevm-browser $b</entry>|" "$x"
-  "${V[@]}" define "$x" >/dev/null || { rm -f "$x"; return 1; }
-  rm -f "$x"
+  sed "s|<entry>browsevm-browser [a-z]*</entry>|<entry>browsevm-browser $b</entry>|" <&6 > "$out"
+  exec 6<&-
+  grep "<entry>browsevm-browser $b</entry>" "$out" >/dev/null ||
+    { say "$src has no browser entry: browsevm.sh install"; return 1; }
 }
 
 running_browser() {
@@ -184,7 +197,7 @@ running_browser() {
 }
 
 cmd_start() {
-  local b=${1:-} gid st x ok=0
+  local b=${1:-} src=${2:-$XML} gid st x ok=0
   for x in "${BROWSERS[@]}"; do [[ $b == "$x" ]] && ok=1; done
   ((ok)) || die "usage: browsevm-ctl start <${BROWSERS[*]}>"
   gid=$(view_gid) || exit 1
@@ -194,15 +207,18 @@ cmd_start() {
     running)    [[ $(running_browser) == "$b" ]] || die "running with $(running_browser): stop it first"
                 hand_over "$gid" || die "running, but no socket $SOCK (stop it first)"
                 say "already running"; return 0 ;;
-    "shut off") ;;
-    gone)       die "domain $DOM missing: browsevm.sh install" ;;
+    gone)       ;;
+    "shut off") die "a persistent definition of $DOM exists (an older install): browsevm.sh install removes it" ;;
     *)          die "domain state '$st': stop it first" ;;
   esac
+  [[ -f $src ]] || die "$src missing: browsevm.sh install"
   [[ -f $BASE ]] || die "$BASE missing: browsevm.sh build"
   # a build replaces the base while it runs: never start on a half-written image
   exec 7>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"
   flock -n -s 7 || die "the base image is being rebuilt (browsevm.sh build / update): try again later"
-  set_browser "$b" || die "could not set the browser ($b) in the domain"
+  x=$(mktemp) || die "mktemp failed"
+  TMPX=$x
+  make_xml "$b" "$src" "$x" || die "could not make the domain with the browser ($b)"
 
   # a new empty overlay in a new tmpfs: the VM's only writable disk. A leftover tmpfs
   # (the VM died without a stop) is unmounted first.
@@ -224,10 +240,12 @@ cmd_start() {
     chcon -t "$SOCK_TYPE" "$RUN" || { down; die "chcon $SOCK_TYPE $RUN failed"; }
   fi
 
-  if ! "${V[@]}" start "$DOM" >/dev/null; then
+  if ! "${V[@]}" create --validate "$x" >/dev/null; then
     down
-    die "virsh start failed (journalctl -u virtqemud, /var/log/libvirt/qemu/$DOM.log)"
+    die "virsh create failed (journalctl -u virtqemud, /var/log/libvirt/qemu/$DOM.log)"
   fi
+  rm -f -- "$x"
+  TMPX=""
   if ! hand_over "$gid"; then
     "${V[@]}" destroy "$DOM" >/dev/null 2>&1
     down
@@ -242,10 +260,12 @@ cmd_stop() {
   if [[ $st != "shut off" && $st != gone ]]; then
     "${V[@]}" shutdown "$DOM" >/dev/null 2>&1
     for ((i = 0; i < STOP_SECS; i++)); do
-      [[ $(state) == "shut off" ]] && break
+      st=$(state)
+      [[ $st == "shut off" || $st == gone ]] && break
       sleep 1
     done
-    if [[ $(state) != "shut off" ]]; then
+    st=$(state)
+    if [[ $st != "shut off" && $st != gone ]]; then
       "${V[@]}" destroy "$DOM" >/dev/null 2>&1
       say "no shutdown in $STOP_SECS s: destroyed"
     fi
@@ -259,7 +279,7 @@ cmd_stop() {
 
 [[ $EUID -eq 0 ]] || die "run as root (by browsevm@<browser>.service)"
 case "${1:-}" in
-  start) cmd_start "${2:-}" ;;
+  start) cmd_start "${2:-}" "${3:-}" ;;
   stop)  cmd_stop ;;
-  *)     echo "usage: browsevm-ctl start <${BROWSERS[*]}> | stop" >&2; exit 2 ;;
+  *)     echo "usage: browsevm-ctl start <${BROWSERS[*]}> [<domain xml>] | stop" >&2; exit 2 ;;
 esac

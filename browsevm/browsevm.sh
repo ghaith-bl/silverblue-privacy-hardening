@@ -40,9 +40,11 @@
 # browsevm-version.py runs as nobody (setpriv, no capabilities, no new privileges), read
 # from stdin: it needs no file access, it only reads the network.
 #
-# install: defines the domain "browsevm" from domain.xml (disk = an overlay on the base
+# install: writes /etc/browsevm/domain.xml from domain.xml (disk = an overlay on the base
 # image that browsevm-ctl makes at start and deletes at stop, the base read-only for the
-# VM; SPICE on a unix socket, no clipboard / USB / shares / agent), installs
+# VM; SPICE on a unix socket, no clipboard / USB / shares / agent; pinned to the host CPUs
+# without an SMT sibling). libvirt keeps no definition: every start is a transient domain
+# made from that file (an older install's persistent "browsevm" is removed). Installs
 # browsevm-ctl (root, run by browsevm@<browser>.service only), browsevm@.service (never
 # enabled), a polkit rule (DAILY_USER may start / stop browsevm@mullvad / @brave, nothing
 # else), /usr/local/bin/browsevm (start + remote-viewer + stop when the window closes)
@@ -54,8 +56,8 @@
 # unit that writes the kiosk's state (cage, the browser, its security level, the script
 # test page, SELinux, consoles, network, errors) to the first serial port; the browsing
 # domain has none, so nothing is ever sent.
-# report defines the domain once with a serial port logged by virtlogd, starts it through
-# browsevm@<browser>.service, prints what the guest wrote, stops it and puts the domain back.
+# report starts the VM once (browsevm-ctl, transient) from a copy of the domain with a
+# serial port logged by virtlogd, prints what the guest wrote and stops it.
 # BROWSEVM_REPORT_SHOT=<file> also saves a screenshot before the stop.
 # BROWSEVM_REPORT_PROBE="<ip>:<port> ..." also hands the guest probe targets (SMBIOS OEM
 # string of this one start): it tries TCP to each (none may open), then 30 rounds of
@@ -79,6 +81,7 @@ MULLVAD_REPO=https://repository.mullvad.net/rpm/stable/mullvad.repo   # same URL
 BRAVE_REPO=https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo   # same URL in browsevm.ks
 BUILD_LOCK=/run/browsevm-build.lock   # held by build; browsevm-ctl / the launcher wait for it
 LIB=/usr/local/lib/browsevm           # root-owned: copy run by browsevm-update.service, viewer relay
+CTL=/usr/local/sbin/browsevm-ctl      # installed copy of browsevm-ctl.sh (start / stop)
 INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good build
 VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
@@ -462,7 +465,8 @@ cmd_install() {
   # (BROWSEVM_CPUSET=<cpuset> to choose, =none for no pinning)
   cpus=${BROWSEVM_CPUSET:-$(cpus_without_sibling)}
   if [[ -z $cpus || $cpus == none ]]; then
-    sed -e "s| cpuset='@CPUSET@'||" -e '/<cputune>/,/<\/cputune>/d' "$HERE/domain.xml" > "$tmp/domain.in"
+    sed -e "s| cpuset='@CPUSET@'||" -e '/<cputune>/,/<\/cputune>/d' -e 's|@CPUSET@|none|g' \
+        "$HERE/domain.xml" > "$tmp/domain.in"
     warn "VM not pinned: no 2 host CPUs without an SMT sibling (or BROWSEVM_CPUSET=none)"
   else
     [[ $cpus =~ ^[0-9]+([,-][0-9]+)*$ ]] || die "BROWSEVM_CPUSET: a cpuset like 12-19 or 4,5,6 (or none)"
@@ -471,13 +475,21 @@ cmd_install() {
   fi
   sed -e "s|@RUNIMG@|$RUNIMG|" -e "s|@NET@|$NET|" -e "s|@SOCK@|$SOCK|" "$tmp/domain.in" > "$tmp/domain.xml"
   if grep '@[A-Z]*@' "$tmp/domain.xml" >/dev/null; then die "domain.xml: a field was not filled"; fi
+  if command -v virt-xml-validate >/dev/null; then
+    virt-xml-validate "$tmp/domain.xml" domain > "$tmp/validate.txt" 2>&1 ||
+      { plain < "$tmp/validate.txt" | tail -n 5; die "domain.xml does not validate (libvirt schema): nothing changed"; }
+    ok "domain.xml validates (libvirt schema)"
+  else
+    warn "virt-xml-validate missing: domain.xml is checked at the first start (virsh create --validate)"
+  fi
   put 0644 "$tmp/domain.xml" "$ETC/domain.xml"
+  # every start: a transient domain from $ETC/domain.xml (browsevm-ctl). A persistent
+  # definition (installs before 2026-12-07) was re-defined at every start: removed
   if [[ $st != gone ]]; then
     "${V[@]}" undefine "$DOM" >/dev/null || die "virsh undefine $DOM failed"
+    ok "persistent definition of $DOM removed: libvirt keeps none now"
   fi
-  "${V[@]}" define --validate "$ETC/domain.xml" >/dev/null ||
-    die "virsh define failed: the domain is not defined now (fix, run again)"
-  ok "domain $DOM defined (disk $RUNIMG = overlay on the base, SPICE socket $SOCK)"
+  ok "domain $DOM: $ETC/domain.xml, a transient domain at every start (disk $RUNIMG = overlay on the base, SPICE socket $SOCK)"
 
   printf '%s\n' "$user" > "$tmp/view-user"
   put 0644 "$tmp/view-user" "$ETC/view-user"
@@ -516,21 +528,17 @@ cmd_install() {
   ok "$user: open 'browsevm Mullvad' or 'browsevm Brave' from the app grid (or run: browsevm [mullvad|brave]); closing the window stops the VM"
 }
 
-# the normal definition back, whatever happened in cmd_report
+# the report's VM stopped, whatever happened in cmd_report (transient: nothing to put back)
 report_restore() {
-  systemctl stop "${UNITS[@]}" >/dev/null 2>&1 || true
-  "${V[@]}" undefine "$DOM" >/dev/null 2>&1 || true
-  "${V[@]}" define "$ETC/domain.xml" >/dev/null ||
-    warn "could not define $ETC/domain.xml again: sudo DAILY_USER=<daily user> $0 install"
+  "$CTL" stop >/dev/null 2>&1 || warn "browsevm-ctl stop failed: sudo $CTL stop"
 }
 
 cmd_report() {
   local st tmp log="$LOGDIR/$DOM-report.serial.log" shot=${BROWSEVM_REPORT_SHOT:-}
   local probe=${BROWSEVM_REPORT_PROBE:-}
-  local secs=${BROWSEVM_REPORT_SECS:-240} t0 b=${1:-mullvad} unit
+  local secs=${BROWSEVM_REPORT_SECS:-240} t0 b=${1:-mullvad}
   [[ $# -le 1 ]] || die "report takes one browser at most"
   [[ $b == mullvad || $b == brave ]] || die "report [mullvad|brave]"
-  unit=browsevm@$b.service
   [[ $EUID -eq 0 ]] || die "run with sudo"
   [[ $secs =~ ^[0-9]+$ ]] || die "BROWSEVM_REPORT_SECS must be a number"
   if [[ -n $probe ]]; then
@@ -538,10 +546,10 @@ cmd_report() {
       die "BROWSEVM_REPORT_PROBE: '<ip>:<port> <ip>:<port> ...' (IPv4, one space between)"
     (( ${#probe} <= 200 )) || die "BROWSEVM_REPORT_PROBE: 200 characters at most"
   fi
-  [[ -f $ETC/domain.xml ]] || die "$ETC/domain.xml missing: install first"
-  st=$("${V[@]}" domstate "$DOM" 2>/dev/null || echo gone)
-  [[ $st == "shut off" ]] || die "domain $DOM is '$st': stop it first (or install)"
+  [[ -f $ETC/domain.xml && -x $CTL ]] || die "$ETC/domain.xml or $CTL missing: install first"
   if vm_active; then die "the VM is in use: close its window first"; fi
+  st=$("${V[@]}" domstate "$DOM" 2>/dev/null || echo gone)
+  [[ $st == gone ]] || die "domain $DOM is '$st' (shut off = an older persistent definition: install first)"
 
   tmp=$(mktemp -d)
   TMPD=$tmp
@@ -557,12 +565,11 @@ cmd_report() {
     ok "probe targets for the guest: $probe"
   fi
 
+  chmod 0600 "$tmp/report.xml"
   rm -f -- "$log"     # an old report is never taken for this start's
   trap 'report_restore; [[ -n $TMPD ]] && rm -rf "$TMPD"' EXIT
   trap 'exit 130' INT TERM
-  "${V[@]}" undefine "$DOM" >/dev/null || die "virsh undefine $DOM failed"
-  "${V[@]}" define --validate "$tmp/report.xml" >/dev/null || die "virsh define (with serial) failed"
-  systemctl start "$unit" || die "$unit did not start (journalctl -u $unit)"
+  "$CTL" start "$b" "$tmp/report.xml" || die "browsevm-ctl start failed (journalctl -u virtqemud)"
   ok "started with $b and a serial port - the guest writes its report 1-3 min after boot"
   t0=$SECONDS
   while (( SECONDS - t0 < secs )); do
@@ -585,7 +592,7 @@ cmd_report() {
   report_restore
   trap '[[ -n $TMPD ]] && rm -rf "$TMPD"' EXIT
   trap - INT TERM
-  ok "stopped, normal domain (no serial port) defined again"
+  ok "stopped (the report's transient domain is gone; the next start has no serial port)"
 }
 
 case "${1:-}" in

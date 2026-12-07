@@ -3,6 +3,8 @@
 # fd opened without following a link (the directory is qemu's: a path can be swapped).
 # The python part of sock_give is cut out of the script and run as it is. No SELinux here:
 # the MCS level is "" (the level step only warns when it fails).
+# make_xml: the transient domain of a start, only from a file of root's that nobody else
+# may write (cut out of the script, the owner check pointed at this test's user).
 #
 #   python3 -I -B -m unittest discover -s tests
 #
@@ -108,6 +110,79 @@ class SockGive(unittest.TestCase):
         ghost = next(n for n in ('qemu-none', 'qemu-none-1', 'qemu-none-2') if n not in names)
         r = self.run_give('spice.sock', owner=ghost)
         self.assertEqual(r.returncode, 1)
+
+
+MAKE_CUT = r'/^make_xml()/,/^}/p'
+DOMAIN = """<domain type='kvm'>
+  <sysinfo type='smbios'>
+    <oemStrings>
+      <entry>browsevm-browser mullvad</entry>
+    </oemStrings>
+  </sysinfo>
+</domain>
+"""
+
+
+class MakeXml(unittest.TestCase):
+    """make_xml: the transient domain of one start, from a file root (here: this test's
+    user) owns and nobody else may write."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ['rm', '-rf', self.d])
+        self.src = os.path.join(self.d, 'domain.xml')
+        self.out = os.path.join(self.d, 'out.xml')
+        with open(self.src, 'w', encoding='ascii') as f:
+            f.write(DOMAIN)
+        os.chmod(self.src, 0o644)
+
+    def make(self, browser='brave', src=None, uid=None):
+        code = (f'source <(sed -n "{MAKE_CUT}" "$1"); say() {{ echo "$*"; }}; '
+                f'XML_UID={os.getuid() if uid is None else uid}; make_xml "$2" "$3" "$4"')
+        return subprocess.run(['bash', '-c', code, 'test', CTL, browser, src or self.src,
+                               self.out], capture_output=True, text=True, timeout=30,
+                              env={'PATH': '/usr/bin:/bin'})
+
+    def test_browser_set(self):
+        r = self.make('brave')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.out, encoding='ascii') as f:
+            out = f.read()
+        self.assertIn('<entry>browsevm-browser brave</entry>', out)
+        self.assertNotIn('mullvad', out)
+        self.assertEqual(out.replace('brave', 'mullvad'), DOMAIN)
+
+    def test_group_writable_refused(self):
+        os.chmod(self.src, 0o664)
+        r = self.make()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('unwritable by others', r.stdout)
+
+    def test_other_writable_refused(self):
+        os.chmod(self.src, 0o646)
+        self.assertEqual(self.make().returncode, 1)
+
+    def test_other_owner_refused(self):
+        r = self.make(uid=os.getuid() + 1)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a regular file of root's", r.stdout)
+
+    def test_link_refused(self):
+        link = os.path.join(self.d, 'link.xml')
+        os.symlink(self.src, link)
+        r = self.make(src=link)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('not an absolute path to a file', r.stdout)
+
+    def test_relative_path_refused(self):
+        self.assertEqual(self.make(src='domain.xml').returncode, 1)
+
+    def test_no_browser_entry_refused(self):
+        with open(self.src, 'w', encoding='ascii') as f:
+            f.write('<domain/>\n')
+        r = self.make()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no browser entry', r.stdout)
 
 
 if __name__ == '__main__':

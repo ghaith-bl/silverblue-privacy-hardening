@@ -44,7 +44,11 @@ beta (2026-11-18).
 - libvirt network `browse` on `virbr-browse`, the /24 of `BROWSEVM_NET` (default 192.168.123), NAT, not autostarted
 - not `default`: hostfw accepts virbr0 <-> virbr0 (`fwd_vm_cross`): lab VMs reachable
 - hostfw `if_vm_iso`: out to the tunnel only; no new flow to / from another bridge or the
-  uplink (rule `fwd_vm_iso`, counter / log `fwd_vm_lan`)
+  uplink (rule `fwd_vm_iso`, counter / log `fwd_vm_lan`). Since 2026-12-07 checked before
+  established flows (a flow that began in the tunnel never leaves by the uplink when the
+  tunnel goes away), nothing to `lan4` through the tunnel (the VPN gateway's resolver and
+  its tcp 1337 answered the VM before, probe 2026-12-07), no IPv6 forwarded
+  (firewall/docs/rules.md)
 - firewalld: zone `browsevm`; policy `browsevm-to-host` REJECT with DHCP and DNS to
   192.168.123.1 only (rich rule: a service in a policy is open on every host address; the
   lab network's dnsmasq on 192.168.122.1:53 answered the VM, probe 2026-11-17);
@@ -209,7 +213,7 @@ sudo DAILY_USER=<daily user> browsevm/browsevm.sh install # again after a change
 ```
 Daily user: app grid `browsevm Mullvad` / `browsevm Brave` (or `browsevm [mullvad|brave]`
 in a terminal). Window closed = VM stopped.
-- domain `browsevm` (`browsevm/domain.xml`, copy of what was defined in
+- domain `browsevm` (`browsevm/domain.xml`, filled in by install as
   `/etc/browsevm/domain.xml`): 4 GiB, 2 vCPU, host-passthrough CPU (below), virtio disk +
   net, virtio-gpu 1920x1080 (no GL), virtio tablet (pointer without an agent), ich9 sound with
   the output codec only + SPICE audio, virtio rng. `<controller type='usb' model='none'/>`
@@ -217,7 +221,32 @@ in a terminal). Window closed = VM stopped.
   channels (vdagent, guest agent), no shares. SPICE: `<clipboard copypaste='no'/>`,
   `<filetransfer enable='no'/>`, image compression off (local socket). `<sysinfo
   type='smbios'><oemStrings><entry>browsevm-browser mullvad</entry>` + `<os><smbios
-  mode='sysinfo'/>`: the browser of the next start
+  mode='sysinfo'/>`: the browser of this start
+- transient (2026-12-07): libvirt keeps no definition of the VM. Every start is `virsh
+  create` of `/etc/browsevm/domain.xml` with the browser's OEM entry set; the domain is gone
+  after the stop. Before, every start re-defined `/etc/libvirt/qemu/browsevm.xml` to set
+  the browser, so AIDE reported that file after each session; it no longer exists, and a
+  domain called `browsevm` that is defined (`shut off`) makes `browsevm-ctl` refuse to
+  start (install removes an older install's definition)
+- hardening of the domain (escape review 2026-12-07, measured on the host before / after):
+  - no nested virtualization: `<feature policy='disable' name='vmx'/>` (and `svm`). The
+    host has `kvm_intel nested=Y`; with VMX the guest's root could run VMs of its own and
+    reach the host kernel's nested-VMX code, which runs outside QEMU's sandbox
+  - `<pmu state='off'/>`: no performance counters in the guest (precise timing for side
+    channels, PMU emulation code)
+  - `<memoryBacking><nosharepages/>`: never merged with another VM's pages (KSM is off on
+    this host; kept off for this VM if it is ever turned on)
+  - virtio-net with `<driver name='qemu'/>`: the guest's network queues are read by QEMU
+    (svirt + seccomp sandbox), not by the host kernel's vhost-net thread
+  - SPICE `<jpeg compression='never'/>`, `<zlib compression='never'/>`, `<playback
+    compression='off'/>`, `<streaming mode='off'/>`: raw images and raw sound only, no
+    video / Opus decoder in the viewer for what the guest shows
+  - pinning: `<vcpu cpuset=...>` + `<cputune><emulatorpin>` on the host CPUs whose core
+    has no SMT sibling (`thread_siblings_list` of one CPU; a hybrid CPU: its efficiency
+    cores, 12-19 on a 12th gen Intel laptop). The VM and QEMU's own threads never run on
+    a hyperthread next to a host program; a core is still time-shared (the kernel's
+    mitigations cover that). None found: not pinned, install warns.
+    `BROWSEVM_CPUSET=<cpuset>|none` chooses
 - CPU `host-passthrough` (decision 2026-11-17): QEMU's recommended mode when a VM is never
   live-migrated. The guest gets the host CPU's mitigation flags (`spec-ctrl`, `md-clear`,
   `ssbd`, ...) and its kernel uses them: it runs hostile code. Fingerprint: no web API
@@ -239,11 +268,13 @@ in a terminal). Window closed = VM stopped.
 - `browsevm@.service` (instances `browsevm@mullvad`, `browsevm@brave`; oneshot,
   `RemainAfterExit`, never enabled) runs `/usr/local/sbin/browsevm-ctl` as root. start
   `<browser>`: refused while a build holds the lock or the VM runs with the other
-  browser; the browser into the domain's OEM string (`virsh dumpxml --inactive`, `sed`
-  on the entry, `virsh define`: a report run's serial port stays), tmpfs + new overlay,
-  network `browse` up if off, `/run/browsevm`, `virsh start`, socket handed over. stop: `virsh shutdown`,
-  destroy after 20 s, tmpfs unmounted, base back to root 0600 `virt_image_t`, network down
-  (unless a build uses it), `/run/browsevm` removed. A failed start leaves nothing behind
+  browser; the domain file opened once and checked through that fd (regular, root's, not
+  writable by group / others), the browser into its OEM entry (`sed`), tmpfs + new
+  overlay, network `browse` up if off, `/run/browsevm`, `virsh create --validate`, socket
+  handed over. stop: `virsh shutdown`, destroy after 20 s (the transient domain is gone),
+  tmpfs unmounted, base back to root 0600 `virt_image_t`, network down (unless a build
+  uses it), `/run/browsevm` removed. A failed start leaves nothing behind. A third
+  argument (another domain file) is for `report` only: the unit never passes one
 - SPICE socket `/run/browsevm/spice.sock`: made by QEMU itself (user `qemu`, `svirt_t`),
   so the directory is `qemu`'s, type `qemu_var_run_t` (the type `svirt_t` may create
   sockets in; `chcon` at every start, /run is a tmpfs), mode 0750, group = the daily
@@ -417,9 +448,10 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
 - Brave: its command line, number of policy keys, the JIT / optimizer / telemetry lines of
   the policy file, `BRAVE-PROFILE present` (its data directory was made)
 - the browsing domain has no serial port: the open fails, nothing is sent. `report`
-  defines the domain once with a serial port (logged by virtlogd to
-  `/var/log/libvirt/qemu/browsevm-report.serial.log`), starts it through the unit, prints
-  the report, stops it, defines the normal domain again
+  makes a copy of `/etc/browsevm/domain.xml` with a serial port (logged by virtlogd to
+  `/var/log/libvirt/qemu/browsevm-report.serial.log`) in a root-only temp folder, starts
+  it with `browsevm-ctl start <browser> <copy>` (transient), prints the report and stops
+  it: nothing to put back
 - probes (step 4): `BROWSEVM_REPORT_PROBE="<ip>:<port> ..."` puts the targets into an
   SMBIOS OEM string of that one start (one more `<entry>` next to the browser's); the
   guest reads `/sys/firmware/dmi/entries/11-0/raw`. Per target one
