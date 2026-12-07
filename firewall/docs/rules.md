@@ -106,13 +106,24 @@ observe-log.md (2026-11-01, 2026-11-05).
 
 | # | comment | match | action | prefix |
 |---|---|---|---|---|
-| 1 | fwd_est | ct established,related | accept | - |
-| 2 | fwd_vm_new | if_vm -> wg0-mullvad, ct new | accept + log | HFW-FWD-VM-NEW |
-| 3 | fwd_vm_vpn | if_vm -> wg0-mullvad | accept | - |
-| 4 | fwd_vm_iso | if_vm_iso -> anything else; anything -> if_vm_iso (new) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 5 | fwd_vm_cross | if_vm -> if_vm (after fwd_vm_iso: virbr0 <-> virbr0 only) | accept | - |
-| 6 | fwd_vm_lan | if_vm -> anything else (LAN, uplink) | deny | HFW-FWD-VM-LAN |
-| 7 | fwd_in | any other new forwarded flow | deny | HFW-FWD-IN |
+| 1 | fwd_vm_iso | if_vm_iso -> not the tunnel; not the tunnel -> if_vm_iso (every packet, established too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 2 | fwd_vm_iso | if_vm_iso, IPv6 | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 3 | fwd_vm_iso | if_vm_iso -> lan4 (private, CGNAT, link-local, multicast), through the tunnel too | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 4 | fwd_est | ct established,related | accept | - |
+| 5 | fwd_vm_new | if_vm -> wg0-mullvad, ct new | accept + log | HFW-FWD-VM-NEW |
+| 6 | fwd_vm_vpn | if_vm -> wg0-mullvad | accept | - |
+| 7 | fwd_vm_iso | if_vm_iso -> anything else; anything -> if_vm_iso (new, the tunnel too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 8 | fwd_vm_cross | if_vm -> if_vm (after fwd_vm_iso: virbr0 <-> virbr0 only) | accept | - |
+| 9 | fwd_vm_lan | if_vm -> anything else (LAN, uplink) | deny | HFW-FWD-VM-LAN |
+| 10 | fwd_in | any other new forwarded flow | deny | HFW-FWD-IN |
+
+- rules 1-3 come before fwd_est: a browsevm flow that began in the tunnel never leaves
+  another way when the tunnel goes away (its next packets would take the uplink with the
+  tunnel address NATed in); Mullvad's own table was the only stop for that before
+- rule 3: the VPN gateway's own services inside the tunnel (resolver, tcp 1337 at a
+  connect) and any other private address routed into it are not the internet
+  (probe 2026-12-07: the gateway's tcp 1337 and 53 answered the VM before)
+- tests/test_hostfw_forward.py keeps this order
 
 ## input (log only - firewalld zones decide; one explicit drop: in_disco)
 

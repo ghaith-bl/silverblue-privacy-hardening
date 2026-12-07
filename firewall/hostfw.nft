@@ -354,11 +354,19 @@ table inet hostfw {
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 
+		# isolated bridge (browsevm) first, before established: a flow that began in the
+		# tunnel never leaves another way (tunnel down: its next packets would take the
+		# uplink with the tunnel address NATed in), nothing to private / VPN-internal
+		# addresses inside the tunnel (the VPN gateway's own services: DNS, tcp 1337), no IPv6.
+		iifname @if_vm_iso oifname != @if_vpn goto deny_fwd_vm_lan comment "fwd_vm_iso"
+		oifname @if_vm_iso iifname != @if_vpn goto deny_fwd_vm_lan comment "fwd_vm_iso"
+		iifname @if_vm_iso meta nfproto ipv6 goto deny_fwd_vm_lan comment "fwd_vm_iso"
+		iifname @if_vm_iso ip daddr @lan4 goto deny_fwd_vm_lan comment "fwd_vm_iso"
 		ct state established,related accept comment "fwd_est"
 		iifname @if_vm oifname @if_vpn ct state new goto allow_fwd_vm_new comment "fwd_vm_new"
 		iifname @if_vm oifname @if_vpn accept comment "fwd_vm_vpn"
-		# isolated bridge: out only to the tunnel (above), nothing new in from another
-		# bridge (lab VMs) or the uplink. Same counter / log as fwd_vm_lan.
+		# isolated bridge: nothing new in, the tunnel included (out: the rules at the top).
+		# Same counter / log as fwd_vm_lan.
 		iifname @if_vm_iso goto deny_fwd_vm_lan comment "fwd_vm_iso"
 		oifname @if_vm_iso goto deny_fwd_vm_lan comment "fwd_vm_iso"
 		iifname @if_vm oifname @if_vm accept comment "fwd_vm_cross"
