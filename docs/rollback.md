@@ -64,6 +64,7 @@ sudo virsh undefine browsevm 2>/dev/null   # installs before 2026-12-07 only (la
 sudo rm /etc/systemd/system/browsevm@.service /etc/systemd/system/browsevm-update.{service,timer}
 sudo rm /etc/polkit-1/rules.d/60-browsevm.rules /usr/local/sbin/browsevm-ctl /usr/local/bin/browsevm
 sudo rm /usr/local/share/applications/browsevm{,-brave}.desktop && sudo systemctl daemon-reload
+sudo rm /etc/pipewire/pipewire-pulse.conf.d/99-browsevm.conf   # viewer's sound socket + module loading back (log out and in)
 sudo rm -r /usr/local/lib/browsevm /var/lib/browsevm   # root copy for the timer, base.info
 sudo rmdir /var/lib/libvirt/browsevm-run          # tmpfs mount point (unmounted at stop)
 sudo rm -f /var/lib/libvirt/images/browsevm-base.new.qcow2 /var/lib/libvirt/images/browsevm-base.qcow2.old

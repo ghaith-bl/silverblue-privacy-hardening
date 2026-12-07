@@ -167,7 +167,13 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
     security level Safer at every start; NoScript applies it, its button stays hidden
     (the browser's default). Brave as the second browser (a site that breaks in Mullvad
     Browser): managed policies, JIT / V8 optimizers off (its "Safer"), no extension,
-    nothing sent by itself
+    nothing sent by itself, no downloads, five extra filter lists of Brave's own catalog
+    (Local State, fetched as Brave components)
+  - both vendors' signing keys pinned by fingerprint in the kickstart (a new key = the
+    build stops until it is checked and added by hand)
+  - guest kernel hardened like the host (KSPP kernel arguments, sysctl file, no IPv6);
+    the kiosk may not run files from its home / tmp (`user_exec_content` off), 5 browser
+    crashes in 5 minutes power the VM off
   - kiosk (cage + browser) as the confined SELinux user `user_u` (user_t), not the
     unit's domain; `NoNewPrivileges` on top
   - base image updated by itself: rebuilt from the kept ISO when 7 days old or when a
@@ -177,9 +183,14 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   On the host, the window (beta, 2026-11-18): remote-viewer only through an own Wayland
   relay (GTK 3 ends the viewer when GNOME Shell reads late) and inside a bwrap sandbox (no
   network, no home, no session bus, no devices, only its three sockets). Cost: a Python
-  relay in the display path, user namespaces needed for the sandbox (already on), the
-  sound socket can record other programs' sound. `BROWSEVM_RELAY=0` /
-  `BROWSEVM_SANDBOX=0` turn one off per start
+  relay in the display path, user namespaces needed for the sandbox (already on).
+  `BROWSEVM_RELAY=0` / `BROWSEVM_SANDBOX=0` turn one off per start.
+  Sound (2026-12-07): the viewer's own pipewire-pulse socket, its clients restricted
+  (play only: no recording, no volume / device change). Host-wide with it:
+  `pulse.allow-module-loading = false`, no program loads PulseAudio modules through
+  pipewire-pulse (pactl load-module refused; the server's own config modules still
+  load). Undo: remove `/etc/pipewire/pipewire-pulse.conf.d/99-browsevm.conf`, log out
+  and in
 
 ## Suricata IDS (not CIS, ids section, 2026-11-24)
 - What: Suricata (Fedora's package, layered with nmap in one transaction) watches the

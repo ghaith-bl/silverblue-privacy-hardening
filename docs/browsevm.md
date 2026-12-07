@@ -105,11 +105,21 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 - network `browse` during the install (started and stopped again if it was off):
   packages come through Mullvad like any VM traffic
 - kickstart: Fedora `@core` + cage + Xwayland + gtk3 and the other libraries a Firefox
-  build needs + pipewire + mesa (CPU rendering) + DejaVu / Noto Arabic fonts; no firefox,
-  openssh-server, qemu-guest-agent,
+  build needs + pipewire + mesa (CPU rendering) + DejaVu / Noto Arabic fonts + gnupg2
+  (key check below); no firefox, openssh-server, qemu-guest-agent,
   spice-vdagent, plymouth. root locked, user `web` locked password, no sudo. SELinux
   enforcing, firewalld zone drop, no sshd, dnf-makecache off, journal volatile, UTC,
-  no IPv6
+  no IPv6 (kernel `ipv6.disable=1`)
+- guest kernel (2026-12-07): a page that reaches the guest kernel is one step from QEMU,
+  so the guest gets less to work with. Kernel arguments `slab_nomerge init_on_alloc=1
+  init_on_free=1 page_alloc.shuffle=1 randomize_kstack_offset=on debugfs=off
+  ipv6.disable=1`; `/etc/sysctl.d/90-browsevm.conf`: `kernel.io_uring_disabled=2`,
+  `kernel.unprivileged_bpf_disabled=1`, `vm.unprivileged_userfaultfd=0`,
+  `kernel.kptr_restrict=2`, `kernel.dmesg_restrict=1`, `kernel.kexec_load_disabled=1`,
+  `kernel.yama.ptrace_scope=2`, `kernel.sysrq=0`, `dev.tty.ldisc_autoload=0` (the host's
+  KSPP choices, docs/deviations.md). User namespaces stay: both browsers' sandboxes use
+  them. `systemd.tty.term.console=dumb systemd.tty.term.ttyS0=dumb`: no colours, terminal
+  queries or OSC 3008 marks from systemd on the serial port of report runs
 - kiosk: `cage@tty1.service` (cage wiki unit, `PAMName=cage`) runs
   `/usr/local/bin/browsevm-kiosk`: the chosen browser full screen, in the foreground for as long
   as one of its processes lives (its start script may detach), then cage ends and the
@@ -117,6 +127,14 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   (Alt+Shift). `NoNewPrivileges=yes`: nothing the browser starts gains privileges through
   setuid / file capabilities. cage, Xwayland and the browser run as the confined SELinux
   user `user_u` (below). Its output goes to the journal
+- crash loop (2026-12-07): `StartLimitIntervalSec=300`, `StartLimitBurst=5`,
+  `StartLimitAction=poweroff` on cage@: a page that crashes the browser to retry an
+  unreliable exploit gets 5 starts in 5 minutes, then the VM powers off (the window
+  closes). Closing the browser 5 times in 5 minutes does the same
+- files the browser writes are not programs (2026-12-07): `browsevm-sebool.service`
+  (oneshot, before cage; cage `Requires=` it) sets `user_exec_content` off at every
+  boot: `user_t` may not run anything from its home or /tmp (a stage-2 payload), only
+  what the image installed
 - no text console on any VT: Fedora 45's console is kmscon (tty1-6), a DRM client that
   holds the display exclusively, so its login prompt was on screen instead of the kiosk
   (first start 2026-11-14). kmscon removed (or masked), `kmsconvt@` / `getty@` masked,
@@ -132,16 +150,37 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   the browser's own: the security level (below)
 - installed in `%post` the way Mullvad documents it for Fedora: repo file from
   `repository.mullvad.net/rpm/stable/mullvad.repo`, `dnf install mullvad-browser`.
-  `gpgcheck=1` is forced into the repo file and a file without a `gpgkey` line is
-  refused: dnf checks the package against Mullvad's key (key from the same site over
-  TLS, as in Mullvad's guide). Not installed = `BROWSEVM: MISSING mullvad-browser`
+  Not installed = `BROWSEVM: MISSING mullvad-browser`
+- signing keys pinned (2026-12-07): a key is never trusted on first use. `pin_key`
+  downloads the key file the vendor's repo file names (https only), `gpg --show-keys
+  --with-colons`: every primary key in it must be one of the fingerprints in the
+  kickstart (`MULLVAD_FPRS`, `BRAVE_FPRS`), else nothing of that vendor is installed
+  (`BROWSEVM: KEY <vendor> MISMATCH: in the file: ...; not pinned: ...`). gpg's export of
+  the pinned keys (not the downloaded file: what gpg did not read as a key, e.g. another
+  key format, never reaches rpm's own parser) -> `/etc/pki/rpm-gpg/browsevm-<vendor>.asc`;
+  every section of the repo file then has
+  `gpgcheck=1` and `gpgkey=file://` that copy only (other key lines and continuation
+  lines dropped): dnf checks the packages against it. A good build needs `BROWSEVM: key
+  mullvad pinned ok` and `... brave pinned ok`. Why: a compromised download server could
+  otherwise ship its own key with its own packages (CWE-494). Fingerprints (checked by
+  hand 2026-12-07):
+  - Mullvad `A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF`: Mullvad's code signing key
+    (mullvad.net "Verifying signatures"), the key dnf imports from
+    `repository.mullvad.net/rpm/mullvad-keyring.asc`
+  - Brave `B2A3DCA350E67256740DF904DE4EC67BE4B0DCA0`,
+    `47D32A74E9A9E013A4B4926C68D513D36A73CD96`,
+    `DBF1A116C220B8C7164F98230686B78420038257` ("Brave Linux Release": what dnf imports
+    from `brave-core.asc`; brave.com/signing-keys shows the key blocks, no fingerprints)
+    + `D8BAD4DE7EE17AF52A834B2D0BB75829C2D4E821` (Brave's 2018 key, expired 2025)
+  - a vendor's new key = the build stops (the base stays): compare the new fingerprint
+    with the vendor's page, add it to the kickstart
 - X11 on cage's Xwayland: the browser's own default (the Tor Project keeps Wayland off
   in it); without Xwayland the kiosk script sets `MOZ_ENABLE_WAYLAND=1`
 - second browser: Brave (Chromium; fingerprint randomized per site and session instead
   of one look for everybody: more sites work, where Mullvad Browser's protections or its
   shared look break them). Installed the way Brave documents it for Fedora Atomic: repo
   file `brave-browser-rpm-release.s3.brave.com/brave-browser.repo` into
-  `/etc/yum.repos.d`, `dnf install brave-browser`; same `gpgcheck=1` / `gpgkey` rules.
+  `/etc/yum.repos.d`, `dnf install brave-browser`; key pinned the same way.
   Not installed = `BROWSEVM: MISSING brave-browser`
 - Brave policies `/etc/brave/policies/managed/browsevm.json`: the host's
   `browsers/brave/policies.json` without its extension allowlist (no extension at all)
@@ -150,7 +189,19 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   exploitable engine paths). Nothing sent by itself: P3A, usage ping, Web Discovery
   (sends browsing data to build Brave Search's index), metrics / crash reports, surveys
   all off; Rewards, Wallet, VPN, Leo, News, Talk, Tor windows off; Shields aggressive,
-  HTTPS only, WebRTC `disable_non_proxied_udp`, no sign-in / sync / passwords / autofill
+  HTTPS only, WebRTC `disable_non_proxied_udp`, no sign-in / sync / passwords / autofill.
+  `DownloadRestrictions` 3: no downloads at all (no drive-by file to run later);
+  `RestoreOnStartup` 5: every start opens a new tab page (a page that crashed the
+  browser is not opened again by itself)
+- Brave's extra filter lists (2026-12-07): five lists of Brave's own catalog on top of
+  Shields aggressive: annoyances (uBO + Fanboy), tracking URLs (AdGuard), Arabic sites
+  (Liste AR), social media (Fanboy), newsletter popups. No extension and no list URL of
+  ours: Brave fetches them as its own components (like the default lists), through the
+  tunnel at each start (every start = a fresh data directory). No enterprise policy
+  exists for them: `%post` writes `Local State` into the kiosk's data directory with
+  `brave.ad_block.regional_filters` = `{<list uuid>: {"enabled": true}}` (pref name from
+  brave-core `prefs::kAdBlockRegionalFilters`, UUIDs from brave/adblock-resources
+  `filter_lists/list_catalog.json`)
 - Brave in the kiosk: `brave-browser --no-first-run --no-default-browser-check
   --disable-gpu --ozone-platform=x11 --user-data-dir=/home/web/.browsevm/brave` (Wayland
   without Xwayland), throwaway like the rest. Its sandbox: user namespaces (the setuid
@@ -377,9 +428,9 @@ Sandbox (`bwrap`, from Silverblue's base: Flatpak uses it):
   own line; home = empty tmpfs (gone at the end: no recent-files list of the socket);
   `/tmp` tmpfs; `/dev` minimal (no `/dev/snd`, no `/dev/dri`: no direct sound devices,
   no GPU driver surface); no `/sys`
-- sockets: the SPICE socket, the relay's fd, the PulseAudio socket
-  (`$XDG_RUNTIME_DIR/pulse/native`, pipewire-pulse) for sound. No session bus (no
-  systemd user manager, no Secret Service), no X11, no other runtime socket
+- sockets: the SPICE socket, the relay's fd, the viewer's own restricted sound socket
+  (`$XDG_RUNTIME_DIR/pulse/browsevm`, below). No session bus (no systemd user manager,
+  no Secret Service), no X11, no other runtime socket
 - env: `GDK_BACKEND=wayland`, `GSETTINGS_BACKEND=memory`, `NO_AT_BRIDGE=1`,
   `GIO_USE_VFS=local`
 - why so little: through the SPICE socket the viewer still talks to the VM (keys,
@@ -389,8 +440,6 @@ Sandbox (`bwrap`, from Silverblue's base: Flatpak uses it):
   the sandbox before it starts the VM and refuses if it fails
 
 Left (beta):
-- the sound socket can also record (other programs' sound: monitor sources); no
-  microphone (`mic` section). Per-client PipeWire permissions: later
 - no seccomp filter yet (Flatpak's list would be next), the viewer is still
   `unconfined_t` (an SELinux domain for it: later)
 - the relay runs outside the sandbox (it must reach GNOME Shell); it only moves bytes
@@ -399,6 +448,41 @@ Left (beta):
 Switches (per start, a note says when one is off): `BROWSEVM_RELAY=0` /
 `BROWSEVM_SANDBOX=0 browsevm brave`. Every end of the viewer: `journalctl -t browsevm`
 as the daily user (exit status, layers, seconds, the relay's numbers).
+
+## Viewer sound (2026-12-07)
+Before: the sandbox had the daily session's normal PulseAudio socket. A taken-over viewer
+(page -> guest kernel -> QEMU -> a spice-gtk bug) could record what the host plays
+(monitor sources) and load modules into pipewire-pulse: code with network sockets and
+devices inside the sound server, outside any sandbox. Sound itself stays (decided
+2026-11-12); now the viewer gets a socket that only plays.
+- `browsevm/browsevm-pulse.conf` -> `/etc/pipewire/pipewire-pulse.conf.d/99-browsevm.conf`
+  (by `browsevm.sh install`; read at pipewire-pulse's next start: log out and in once)
+- `server.address`: `unix:native` (the normal socket, kept) + `{ address =
+  "unix:browsevm" client.access = "restricted" max-clients = 8 }` =
+  `$XDG_RUNTIME_DIR/pulse/browsevm`. pipewire-pulse sets `pipewire.client.access =
+  restricted` on every client of that socket; a client cannot set or change a
+  `pipewire.*` property (pipewire-pulse drops them from a client's proplist, PipeWire
+  refuses changes). WirePlumber gives restricted clients `rx` only (0.5:
+  `access-default.lua` / `find-default-access.lua`): they see the objects (device names,
+  other programs' stream names) and play their own stream; no volume / device change, no
+  moving other programs' streams
+- `pulse.rules`: clients with `pipewire.client.access = "restricted"` get the quirks
+  `block-record-stream` (no record stream at all: no monitor), `block-sink-volume`,
+  `block-source-volume`. The file is a drop-in (`99-`): its rule comes after the default
+  rules, so its quirks are the ones such a client keeps whatever names it gives itself
+  (quirks of the last matching rule win)
+- `pulse.allow-module-loading = false`: no client loads or unloads a module, on either
+  socket (the setting is the server's, not per socket). Modules of pipewire-pulse's own
+  config (`pulse.cmd`) still load. Cost: a desktop program that loads modules through
+  pactl stops working (look first, as the daily user: `pactl list modules short`)
+- the launcher binds only that socket into the sandbox (`PULSE_SERVER=unix:...`), also
+  with `BROWSEVM_SANDBOX=0`; never the normal one. Socket missing (installed, no new
+  login since): that start has no sound, a note says why
+- check (as the daily user, libpulse): play on the socket = ok, record = refused
+  (access denied), load-module = refused; the normal socket still plays and records,
+  load-module refused there too
+- left: a restricted client still sees the names of devices and of other programs'
+  streams (WirePlumber's `r`); finer per-object PipeWire permissions: later
 
 ## SELinux (host)
 - QEMU: `svirt_t` + a random MCS pair per start (sVirt, dynamic label), seccomp sandbox
@@ -459,8 +543,16 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
 - Mullvad Browser: seconds of the headless first start (ended by TERM / KILL), its
   command line (`--profile`), `prefs.js` lines `security_level`, whether
   `extension-preferences.json` is there
-- Brave: its command line, number of policy keys, the JIT / optimizer / telemetry lines of
-  the policy file, `BRAVE-PROFILE present` (its data directory was made)
+- Brave: its command line, number of policy keys, the JIT / optimizer / telemetry /
+  download / restore lines of the policy file, `BRAVE-PROFILE present` (its data
+  directory was made); `ADBLOCK <list> enabled true|false|missing component
+  <version>|none` per extra list (the report waits up to 90 s for the list components);
+  `RENDERER pid <n> jitless yes|no seccomp <n> pidns-depth <n> nnp <n> js-flags <...>` per
+  renderer (the processes that run pages: V8 without JIT, seccomp-bpf filter = 2, own pid
+  namespace = depth >= 1) and `RENDERERS <n> jitless <n> seccomp2 <n> own-pidns <n>`
+- every report: `CAGE-LIMIT` (start limit of the kiosk unit), `SEBOOL user_exec_content
+  --> off`, `SYSCTL <key> <value>` for the guest sysctl file, `CMDLINE` (kernel arguments),
+  `IPV6 off`, `FIREWALLD active zone drop` (the guest's firewall still runs without IPv6)
 - the browsing domain has no serial port: the open fails, nothing is sent. `report`
   makes a copy of `/etc/browsevm/domain.xml` with a serial port (logged by virtlogd to
   `/var/log/libvirt/qemu/browsevm-report.serial.log`) in a root-only temp folder, starts
@@ -472,7 +564,8 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
   TCP connect (`PROBE lateral <target> OPEN|closed|timeout`), then 30 rounds (`PROBE round
   <n> start <epoch> mullvad-check ok|fail tcp-443 ok|fail`: `am.i.mullvad.net/connected`
   says connected, TCP to its address without DNS). The normal domain has no probe entry:
-  nothing is probed
+  nothing is probed. Also `PROBE rebind 10-0-0-1.sslip.io: none`: a public name whose
+  answer is a private address gets no address in the VM (dnsmasq `stop-dns-rebind`)
 - known lines, harmless: `virt/tdx: TDX not supported by the host platform` (kernel, no
   TDX on this CPU); AVC on `/dev/udmabuf` (SELinux (guest), above)
 
@@ -523,6 +616,9 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   still signed (a downgrade / freeze attack) would otherwise put a browser with known
   holes back. Compared as rpm compares versions (`rpmvercmp`, `~` / `^`), without the
   epoch (`rpm -q` in `base.info` has none; neither repository sets one)
+- how fast a fixed browser reaches the VM: at the next daily run (up to a day + the
+  timer's 2 h random delay), and never while the VM runs: a window left open keeps the
+  old browser (`update` skips a VM in use). Close the VM when done
 - `--if-older N`: the age from `base.info` (`built <epoch>`), else the file's mtime;
   younger = exit 0. VM in use = exit 0 (the next day tries again)
 - `--if-newer` (with `--if-older`): a base younger than N days is still rebuilt when a
@@ -550,7 +646,13 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 - QEMU / KVM escape + SELinux bypass; CPU side channels
 - what is typed in the VM browser is seen there: no logins to real accounts
 - a needed file has no way out (by design)
-- the viewer (beta layers): see "Viewer: relay + sandbox" (sound socket, no seccomp yet)
+- the viewer (beta layers): see "Viewer: relay + sandbox" and "Viewer sound" (no seccomp
+  yet; the sound socket shows device / stream names)
+- limits of the 2026-12-07 escape review: the guest kernel and QEMU stay the attack path
+  to the host (svirt, seccomp, no nested VMX / PMU / vhost / shared pages, pinned to cores
+  without an SMT sibling: less, not nothing); the VM's exit address is the host's VPN
+  exit; a browser fix reaches the VM at the next daily run (Updates); Brave's filter lists
+  and both browsers come from their vendors' servers (signatures checked, keys pinned)
 
 ## Steps
 1. network: `browse`, firewalld zone + policies, hostfw `if_vm_iso`, kvmlan (done)
@@ -563,3 +665,9 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 6. README, deviations, rollback, verification rows; kiosk as `user_u`; DNS to its own
    bridge only (2026-11-17)
 7. viewer: Wayland relay + bwrap sandbox, beta (2026-11-18)
+8. escape review (2026-12-07): forward rules before established flows, no private
+   addresses through the tunnel, DNS straight to the VPN's resolver + rebind block, no
+   nested VMX / PMU / shared pages / vhost, raw SPICE, pinned cores, transient domain;
+   image: guest kernel settings, pinned vendor keys, crash limit, no downloads, no exec
+   from home / tmp, Brave's extra filter lists, renderer checks; viewer's restricted
+   sound socket
