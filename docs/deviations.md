@@ -172,8 +172,9 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   - both vendors' signing keys pinned by fingerprint in the kickstart (a new key = the
     build stops until it is checked and added by hand)
   - guest kernel hardened like the host (KSPP kernel arguments, sysctl file, no IPv6);
-    the kiosk may not run files from its home / tmp (`user_exec_content` off), 5 browser
-    crashes in 5 minutes power the VM off
+    the kiosk may not run files from its home / tmp (`user_exec_content` off; a small
+    local module gives back read / write mappings of those files, never execute), 5
+    browser crashes in 5 minutes power the VM off (not in a report run)
   - kiosk (cage + browser) as the confined SELinux user `user_u` (user_t), not the
     unit's domain; `NoNewPrivileges` on top
   - base image updated by itself: rebuilt from the kept ISO when 7 days old or when a

@@ -127,14 +127,25 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   (Alt+Shift). `NoNewPrivileges=yes`: nothing the browser starts gains privileges through
   setuid / file capabilities. cage, Xwayland and the browser run as the confined SELinux
   user `user_u` (below). Its output goes to the journal
-- crash loop (2026-12-07): `StartLimitIntervalSec=300`, `StartLimitBurst=5`,
-  `StartLimitAction=poweroff` on cage@: a page that crashes the browser to retry an
-  unreliable exploit gets 5 starts in 5 minutes, then the VM powers off (the window
-  closes). Closing the browser 5 times in 5 minutes does the same
+- crash loop (2026-12-07): `StartLimitIntervalSec=300`, `StartLimitBurst=5` on cage@,
+  `OnFailure=browsevm-crashloop.service`: a page that crashes the browser to retry an
+  unreliable exploit gets 5 starts in 5 minutes, then the unit fails and
+  `browsevm-crashloop` powers the VM off (the window closes). Closing the browser 5
+  times in 5 minutes does the same. Not in a report run (the domain has a serial port:
+  `/sys/class/tty/ttyS0/type` not 0): the report must still come out and say why (first
+  try with `StartLimitAction=poweroff`: the VM was off after 22 s, no report)
 - files the browser writes are not programs (2026-12-07): `browsevm-sebool.service`
   (oneshot, before cage; cage `Requires=` it) sets `user_exec_content` off at every
   boot: `user_t` may not run anything from its home or /tmp (a stage-2 payload), only
-  what the image installed
+  what the image installed. The boolean also carries `map` (Fedora's exec permission
+  set has it, and it is the only rule giving `user_t` map on those files). Off alone
+  (first try): Mullvad Browser's database shared memory and the accessibility bus's
+  settings were denied (`map`), the bus aborted, and Brave did not start. The image's
+  own module `browsevm_map`
+  (`semodule -n -i`, CIL: `allow user_t user_home_type (file (map))`, same for
+  `user_tmp_t`) gives read / write mappings back, never `execute`: execve and executable
+  mappings of those files stay denied. A good build needs `BROWSEVM: selinux module
+  browsevm_map installed`
 - no text console on any VT: Fedora 45's console is kmscon (tty1-6), a DRM client that
   holds the display exclusively, so its login prompt was on screen instead of the kiosk
   (first start 2026-11-14). kmscon removed (or masked), `kmsconvt@` / `getty@` masked,
@@ -550,9 +561,13 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
   `RENDERER pid <n> jitless yes|no seccomp <n> pidns-depth <n> nnp <n> js-flags <...>` per
   renderer (the processes that run pages: V8 without JIT, seccomp-bpf filter = 2, own pid
   namespace = depth >= 1) and `RENDERERS <n> jitless <n> seccomp2 <n> own-pidns <n>`
-- every report: `CAGE-LIMIT` (start limit of the kiosk unit), `SEBOOL user_exec_content
-  --> off`, `SYSCTL <key> <value>` for the guest sysctl file, `CMDLINE` (kernel arguments),
-  `IPV6 off`, `FIREWALLD active zone drop` (the guest's firewall still runs without IPv6)
+- every report: `CAGE-LIMIT` (start limit + OnFailure of the kiosk unit), `SEBOOL
+  user_exec_content --> off`, `SEMODULE browsevm_map present`, `SYSCTL <key> <value>` for
+  the guest sysctl file, `CMDLINE` (kernel arguments), `IPV6 off`, `FIREWALLD active zone
+  drop` (the guest's firewall still runs without IPv6), the kiosk log (cage + browser
+  output, last 25 lines: why a browser ended)
+- a guest that powers itself off before its report: `report` stops waiting at once
+  (`the VM is 'gone' after N s, before its report`) and shows what the serial port got
 - the browsing domain has no serial port: the open fails, nothing is sent. `report`
   makes a copy of `/etc/browsevm/domain.xml` with a serial port (logged by virtlogd to
   `/var/log/libvirt/qemu/browsevm-report.serial.log`) in a root-only temp folder, starts
