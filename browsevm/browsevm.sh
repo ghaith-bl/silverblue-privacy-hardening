@@ -50,9 +50,11 @@
 # browsevm-ctl (root, run by browsevm@<browser>.service only), browsevm@.service (never
 # enabled), a polkit rule (DAILY_USER may start / stop browsevm@mullvad / @brave, nothing
 # else), /usr/local/bin/browsevm (start + remote-viewer + stop when the window closes)
-# and its two desktop entries, the viewer's Wayland relay (beta) and a root-owned copy of
-# this script + the kickstart in $LIB, browsevm-update.timer (enabled). The daily user
-# gets no libvirt access. Run again after a change here; the VM must be off.
+# and its two desktop entries, the viewer's Wayland relay (beta), the viewer's own
+# restricted sound socket (browsevm-pulse.conf as a pipewire-pulse drop-in) and a
+# root-owned copy of this script + the kickstart in $LIB, browsevm-update.timer
+# (enabled). The daily user gets no libvirt access. Run again after a change here; the
+# VM must be off.
 #
 # report: nobody can log in to the VM (no shell, no ssh, no agent). The image has a small
 # unit that writes the kiosk's state (cage, the browser, its security level, the script
@@ -85,6 +87,7 @@ BUILD_LOCK=/run/browsevm-build.lock   # held by build; browsevm-ctl / the launch
 LIB=/usr/local/lib/browsevm           # root-owned: copy run by browsevm-update.service, viewer relay
 CTL=/usr/local/sbin/browsevm-ctl      # installed copy of browsevm-ctl.sh (start / stop)
 INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good build
+PULSE_DIR=/etc/pipewire/pipewire-pulse.conf.d   # the viewer's restricted sound socket (browsevm-pulse.conf)
 VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
 UNITS=(browsevm@mullvad.service browsevm@brave.service)
@@ -452,7 +455,7 @@ cmd_install() {
   done
   for f in domain.xml browsevm-ctl.sh browsevm-view.sh browsevm@.service 60-browsevm.rules browsevm.desktop \
            browsevm-brave.desktop browsevm-update.service browsevm-update.timer browsevm.ks browsevm.sh \
-           browsevm-wlrelay.py browsevm-version.py; do
+           browsevm-wlrelay.py browsevm-version.py browsevm-pulse.conf; do
     [[ -f $HERE/$f ]] || die "$HERE/$f missing: run from the repo"
   done
   "${V[@]}" net-info "$NET" >/dev/null 2>&1 || die "network $NET missing: sudo ./harden-workstation.sh browsevm"
@@ -509,6 +512,10 @@ cmd_install() {
   put 0644 "$tmp/60-browsevm.rules" /etc/polkit-1/rules.d/60-browsevm.rules
   put 0644 "$HERE/browsevm.desktop" /usr/local/share/applications/browsevm.desktop
   put 0644 "$HERE/browsevm-brave.desktop" /usr/local/share/applications/browsevm-brave.desktop
+  # the viewer's sound: an own pipewire-pulse socket with restricted clients (play only,
+  # no recording, no modules)
+  install -d -m 0755 "$PULSE_DIR"
+  put 0644 "$HERE/browsevm-pulse.conf" "$PULSE_DIR/99-browsevm.conf"
 
   # the daily update runs a root-owned copy, never the repo in a home
   install -d -m 0755 "$LIB"
@@ -531,6 +538,7 @@ cmd_install() {
   [[ -x /usr/bin/bwrap ]] ||
     warn "bwrap missing: the viewer's sandbox (beta) cannot start; BROWSEVM_SANDBOX=0 browsevm ... starts without it"
   ok "$user: open 'browsevm Mullvad' or 'browsevm Brave' from the app grid (or run: browsevm [mullvad|brave]); closing the window stops the VM"
+  ok "$user: log out and in once after a change of $PULSE_DIR/99-browsevm.conf (the viewer's sound socket comes with pipewire-pulse's next start)"
 }
 
 # the report's VM stopped, whatever happened in cmd_report (transient: nothing to put back)

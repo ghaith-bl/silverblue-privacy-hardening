@@ -103,14 +103,24 @@ started=1
 systemctl start "$UNIT" || { note "could not start $UNIT (journalctl -u $UNIT)"; exit 1; }
 [[ -S $SOCK && -w $SOCK ]] || { note "no access to $SOCK"; exit 1; }
 
+# sound: the viewer's own pipewire-pulse socket (browsevm-pulse.conf, installed by
+# browsevm.sh install): its clients play only (no recording, no device / volume change,
+# no module). Never the normal socket ($RT/pulse/native: full access). Missing (installed
+# but pipewire-pulse not started again since): this start has no sound, a note says why.
+PULSE=$RT/pulse/browsevm
+if [[ ! -S $PULSE ]]; then
+  note "no sound this time: the viewer's sound socket is missing (log out and in once after browsevm.sh install)"
+  PULSE=""
+fi
+
 # sandbox: what remote-viewer sees. Through the SPICE socket it can still talk to the VM
 # (its keys and pointer), so it gets nothing worth taking: no home (empty tmpfs), no
 # machine-id, this user's own passwd / group line only, no network, no session bus, no
-# /dev/snd or /dev/dri (sound only through the PulseAudio socket), no new user namespace
-# inside, a new session (no terminal to push keys into).
+# /dev/snd or /dev/dri (sound only through the restricted socket above), no new user
+# namespace inside, a new session (no terminal to push keys into).
 SB=()
 sandbox_cmd() {
-  local e pulse=$RT/pulse/native
+  local e
   SB=("$BWRAP" --unshare-all --unshare-user --disable-userns --die-with-parent --new-session
       --clearenv
       --ro-bind /usr /usr
@@ -127,8 +137,8 @@ sandbox_cmd() {
        --setenv LANG "${LANG:-C.UTF-8}" --setenv XDG_RUNTIME_DIR "$RT"
        --setenv GDK_BACKEND wayland --setenv GSETTINGS_BACKEND memory --setenv NO_AT_BRIDGE 1
        --setenv GIO_USE_VFS local)
-  if [[ -S $pulse ]]; then
-    SB+=(--ro-bind "$pulse" "$pulse" --setenv PULSE_SERVER "unix:$pulse")
+  if [[ -n $PULSE ]]; then
+    SB+=(--ro-bind "$PULSE" "$PULSE" --setenv PULSE_SERVER "unix:$PULSE")
   fi
   if ((RELAY)); then
     SB+=(--setenv WAYLAND_SOCKET @WAYLAND_SOCKET@)   # the relay puts its fd number here
@@ -157,7 +167,9 @@ while :; do
   ((RELAY)) && cmd+=("$PY" -I "$RELAY_PY" --)
   if ((SANDBOX)); then sandbox_cmd; cmd+=("${SB[@]}"); fi
   t0=$SECONDS
-  env -u DISPLAY GDK_BACKEND=wayland "${cmd[@]}" "${viewer[@]}" 9>&- 2> "$err"
+  # without the sandbox too: the restricted socket (or no sound), never the normal one
+  if [[ -n $PULSE ]]; then snd=(PULSE_SERVER="unix:$PULSE"); else snd=(PULSE_SERVER=unix:/nonexistent); fi
+  env -u DISPLAY GDK_BACKEND=wayland "${snd[@]}" "${cmd[@]}" "${viewer[@]}" 9>&- 2> "$err"
   rc=$?
   cat "$err" >&2
   stats=$(grep '^browsevm-wlrelay: viewer->desktop' "$err" | tail -n 1)
