@@ -240,13 +240,60 @@ class ImageFiles(unittest.TestCase):
     def test_cage_crash_limit_and_sebool(self):
         cage = re.search(r"cage@\.service <<'UNIT'\n(.*?)\nUNIT\n", POST, re.S).group(1)
         unit = cage.split('[Service]')[0]
-        for l in ('StartLimitIntervalSec=300', 'StartLimitBurst=5', 'StartLimitAction=poweroff',
+        for l in ('StartLimitIntervalSec=300', 'StartLimitBurst=5',
+                  'OnFailure=browsevm-crashloop.service',
                   'Requires=browsevm-sebool.service', 'After=browsevm-sebool.service'):
             self.assertIn(l + '\n', unit)
+        # the poweroff is the crashloop unit's (not in a report run), not systemd's own
+        self.assertNotIn('StartLimitAction', unit)
         sb = re.search(r"browsevm-sebool\.service <<'UNIT'\n(.*?)\nUNIT\n", POST, re.S).group(1)
         self.assertIn('ExecStart=/usr/sbin/setsebool user_exec_content off', sb)
         self.assertIn('Before=cage@tty1.service', sb)
         self.assertIn('systemctl enable browsevm-sebool.service', POST)
+
+    def test_map_module_gives_map_never_execute(self):
+        cil = heredoc('CIL')
+        rules = re.findall(r'^\((allow \S+ \S+ \(file \(([a-z_ ]+)\)\))\)$', cil, re.M)
+        self.assertEqual([r[0] for r in rules], ['allow user_t user_home_type (file (map))',
+                                                 'allow user_t user_tmp_t (file (map))'])
+        self.assertNotIn('execute', re.sub(r';.*', '', cil))
+        self.assertIn('semodule -n -i /root/browsevm_map.cil', POST)
+        self.assertIn('SEMODULE browsevm_map', heredoc('REPORT'))
+
+    def run_crashloop(self, ttytype):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, 'bin'))
+            with open(os.path.join(d, 'bin', 'systemctl'), 'w', encoding='ascii') as f:
+                f.write('#!/bin/sh\necho "systemctl $*" >> "$CALLS"\n')
+            os.chmod(os.path.join(d, 'bin', 'systemctl'), 0o755)
+            script = os.path.join(d, 'crashloop')
+            with open(script, 'w', encoding='ascii') as f:
+                f.write(heredoc('CRASH') + '\n')
+            tt = os.path.join(d, 'type')
+            if ttytype is not None:
+                with open(tt, 'w', encoding='ascii') as f:
+                    f.write(ttytype + '\n')
+            calls = os.path.join(d, 'calls')
+            r = subprocess.run(['bash', script], capture_output=True, text=True, timeout=30,
+                               env=dict(ENV, PATH=os.path.join(d, 'bin') + ':/usr/bin:/bin',
+                                        BROWSEVM_TTY_TYPE=tt, CALLS=calls))
+            got = open(calls, encoding='ascii').read() if os.path.exists(calls) else ''
+            return r, got
+
+    def test_crashloop_powers_off_without_serial_port(self):
+        for t in ('0', None):
+            r, calls = self.run_crashloop(t)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(calls, 'systemctl poweroff --no-block\n', t)
+
+    def test_crashloop_keeps_a_report_run(self):
+        r, calls = self.run_crashloop('4')   # 16550A: the report domain's serial port
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(calls, '')
+        self.assertIn('report run, no poweroff', r.stdout)
+
+    def test_report_shows_the_kiosk_log(self):
+        self.assertIn('journalctl -b -u cage@tty1.service', heredoc('REPORT'))
 
     def test_report_probes_rebind(self):
         self.assertIn('getent ahostsv4 10-0-0-1.sslip.io', heredoc('REPORT'))
@@ -257,7 +304,8 @@ class ImageFiles(unittest.TestCase):
 
 
 class BuildGood(unittest.TestCase):
-    LINES = ['BROWSEVM: key mullvad pinned ok: X', 'BROWSEVM: key brave pinned ok: Y',
+    LINES = ['BROWSEVM: selinux module browsevm_map installed',
+             'BROWSEVM: key mullvad pinned ok: X', 'BROWSEVM: key brave pinned ok: Y',
              'BROWSEVM: browser mullvad-browser-15.0-1.x86_64',
              'BROWSEVM: browser brave-browser-1.100.62-1.x86_64', 'BROWSEVM: post done']
 

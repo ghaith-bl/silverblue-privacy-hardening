@@ -313,9 +313,11 @@ say "guest sysctl file $(grep -c '^[a-z]' /etc/sysctl.d/90-browsevm.conf) keys"
 # the display for itself), NoNewPrivileges (no setuid / file capability gain for
 # anything the browser starts: sudo, su, pkexec are dead ends), the browser of this start
 # from browsevm-select as an environment file (read by systemd, not by the confined user).
-# Crash loop: 5 starts in 5 minutes, then the VM powers off (the window closes). A page
-# that crashes the browser to retry an unreliable exploit gets a few tries, not endless
-# ones. Never without browsevm-sebool (below): the kiosk user may not run files it wrote.
+# Crash loop: 5 starts in 5 minutes = the unit fails, browsevm-crashloop (below) powers
+# the VM off (the window closes). A page that crashes the browser to retry an unreliable
+# exploit gets a few tries, not endless ones. Not in a report run (the domain has a
+# serial port): its report must still come out and say why. Never without
+# browsevm-sebool (below): the kiosk user may not run files it wrote.
 cat > /etc/systemd/system/cage@.service <<'UNIT'
 [Unit]
 Description=Cage Wayland kiosk on %I
@@ -330,7 +332,7 @@ Requires=browsevm-sebool.service
 After=browsevm-sebool.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
-StartLimitAction=poweroff
+OnFailure=browsevm-crashloop.service
 
 [Service]
 Type=simple
@@ -469,6 +471,45 @@ ExecStart=/usr/sbin/setsebool user_exec_content off
 WantedBy=graphical.target
 UNIT
 systemctl enable browsevm-sebool.service >/dev/null 2>&1
+# user_exec_content off takes "map" too: Fedora's exec permission set carries it, and the
+# boolean is the only rule that gives user_t map on its home and /tmp files. Without it
+# (first try) Mullvad Browser's database shared memory and the accessibility bus's
+# settings were denied (map), and Brave did not start. A small module gives
+# map back - never execute: execve and executable mappings of those files still need
+# "execute", which stays denied. -n: built into the image's policy, loaded at its boot.
+cat > /root/browsevm_map.cil <<'CIL'
+; browsevm kiosk: read / write mappings of its own home and /tmp files (not execute)
+(allow user_t user_home_type (file (map)))
+(allow user_t user_tmp_t (file (map)))
+CIL
+if semodule -n -i /root/browsevm_map.cil > /tmp/semodule.log 2>&1; then
+  say "selinux module browsevm_map $(semodule -l 2>/dev/null | grep -qx browsevm_map && echo installed || echo MISSING)"
+else
+  say "selinux module browsevm_map FAILED: $(head -c 200 /tmp/semodule.log | tr '\n' ' ')"
+fi
+rm -f /root/browsevm_map.cil
+
+# the kiosk unit failed for good (crash loop): power off, except in a report run (the
+# domain has a serial port: a real UART reports a type other than 0)
+cat > /usr/local/sbin/browsevm-crashloop <<'CRASH'
+#!/bin/bash
+t=$(cat "${BROWSEVM_TTY_TYPE:-/sys/class/tty/ttyS0/type}" 2>/dev/null)
+if [ -n "$t" ] && [ "$t" != 0 ]; then
+  echo "kiosk crash loop: report run, no poweroff"
+  exit 0
+fi
+echo "kiosk crash loop: powering off"
+exec systemctl poweroff --no-block
+CRASH
+chmod 0755 /usr/local/sbin/browsevm-crashloop
+cat > /etc/systemd/system/browsevm-crashloop.service <<'UNIT'
+[Unit]
+Description=browsevm: the kiosk failed again and again - power the VM off
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/browsevm-crashloop
+UNIT
 usermod -Z user_u web 2>/tmp/seuser.log || semanage login -a -s user_u web 2>>/tmp/seuser.log || true
 su=$(awk -F: '$1 == "web" { print $2 }' /etc/selinux/targeted/seusers 2>/dev/null)
 if [ "$su" = user_u ]; then say "seuser web user_u"
@@ -535,7 +576,7 @@ fi
   echo "-- cage unit"
   systemctl show cage@tty1.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus | tr '\n' ' '
   echo
-  echo "CAGE-LIMIT $(systemctl show cage@tty1.service -p StartLimitBurst -p StartLimitIntervalUSec -p StartLimitAction | tr '\n' ' ')"
+  echo "CAGE-LIMIT $(systemctl show cage@tty1.service -p StartLimitBurst -p StartLimitIntervalUSec -p OnFailure | tr '\n' ' ')"
   journalctl -b -u cage@tty1.service --no-pager -o cat -n 40 | cut -c1-200
   echo "-- processes of web: name, SELinux label, no_new_privs"
   for p in $(pgrep -u web -x cage) $(pgrep -u web -o -f "$BP"); do
@@ -558,6 +599,7 @@ fi
   getsebool user_exec_content deny_execmem 2>/dev/null | tr '\n' ' '
   echo
   echo "SEBOOL $(getsebool user_exec_content 2>/dev/null | tr -s ' ') (unit browsevm-sebool $(systemctl is-active browsevm-sebool.service))"
+  echo "SEMODULE browsevm_map $(semodule -l 2>/dev/null | grep -qx browsevm_map && echo present || echo missing)"
   echo "processes of web (label, pid, name):"
   ps -u web -o label=,pid=,comm= | sort -k3 | cut -c1-110
   for x in Xwayland cage; do
@@ -572,6 +614,10 @@ fi
     sed -n 's/.*{ \([^}]*\) } for .*comm="\([^"]*\)".*scontext=[^:]*:[^:]*:\([^:]*\):[^ ]* tcontext=[^:]*:[^:]*:\([^:]*\):[^ ]* tclass=\([a-z_0-9]*\).*/\2 \3 -> \4 \5 {\1}/p' |
     sort | uniq -c | sort -rn | head -n 25 | cut -c1-160
   journalctl -b --no-pager -o cat -g 'avc: +denied' -n 6 | cut -c1-220
+  # what the browser said (its output goes to the kiosk unit's journal): why it ended,
+  # when it did
+  echo "-- kiosk log (cage + browser), last 25 lines"
+  journalctl -b -u cage@tty1.service --no-pager -o cat -n 25 | cut -c1-200
   if [ "$B" = brave ]; then
   echo "-- Brave"
   p=$(pgrep -u web -o -f 'brave.com/brave/brave')
@@ -745,7 +791,7 @@ say "cage unit $(systemctl is-enabled cage@tty1.service)"
 say "consoles kmsconvt@ $(systemctl is-enabled kmsconvt@tty1.service 2>&1 | tail -n 1), getty@ $(systemctl is-enabled getty@tty1.service 2>&1 | tail -n 1), serial-getty@ $(systemctl is-enabled serial-getty@ttyS0.service 2>&1 | tail -n 1)"
 say "report unit $(systemctl is-enabled browsevm-report.service 2>&1 | tail -n 1), browser select unit $(systemctl is-enabled browsevm-select.service 2>&1 | tail -n 1)"
 say "kiosk script $(test -x /usr/local/bin/browsevm-kiosk && echo present || echo MISSING)"
-say "sebool unit $(systemctl is-enabled browsevm-sebool.service 2>&1 | tail -n 1), cage start limit $(sed -n 's/^StartLimit\(Burst\|Action\)=//p' /etc/systemd/system/cage@.service | tr '\n' ' ')"
+say "sebool unit $(systemctl is-enabled browsevm-sebool.service 2>&1 | tail -n 1), cage start limit $(sed -n 's/^\(StartLimitBurst\|OnFailure\)=//p' /etc/systemd/system/cage@.service | tr '\n' ' ')"
 say "kernel args $(sed -n 's/^options //p' /boot/loader/entries/*.conf 2>/dev/null | head -n 1 | tr ' ' '\n' | grep -E '^(slab_nomerge|init_on_alloc|init_on_free|page_alloc|randomize_kstack|debugfs|ipv6|systemd\.tty)' | tr '\n' ' ')"
 say "release $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 say "post done"

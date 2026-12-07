@@ -331,10 +331,12 @@ cmd_newest() {
 }
 
 # good build = the install finished, both vendors' keys matched the pinned fingerprints
-# (browsevm.ks) and both browsers are in the image
+# (browsevm.ks), both browsers are in the image and the kiosk's SELinux module is in
+# (without it the browsers cannot map their own files)
 build_good() {
   local log=$1
   [[ -f $log ]] && grep -a 'BROWSEVM: post done' "$log" >/dev/null &&
+    grep -a 'BROWSEVM: selinux module browsevm_map installed' "$log" >/dev/null &&
     grep -a 'BROWSEVM: key mullvad pinned ok' "$log" >/dev/null &&
     grep -a 'BROWSEVM: key brave pinned ok' "$log" >/dev/null &&
     grep -a 'BROWSEVM: browser mullvad-browser-' "$log" >/dev/null &&
@@ -587,6 +589,12 @@ cmd_report() {
   t0=$SECONDS
   while (( SECONDS - t0 < secs )); do
     if grep -a 'BROWSEVM-REPORT end' "$log" >/dev/null 2>&1; then break; fi
+    # a guest that powered itself off writes nothing more: no need to wait for the time
+    st=$("${V[@]}" domstate "$DOM" 2>/dev/null || echo gone)
+    if [[ $st != running ]]; then
+      warn "the VM is '$st' after $(( SECONDS - t0 )) s, before its report"
+      break
+    fi
     sleep 10
     printf '  %3d s  waiting for the report\n' $(( SECONDS - t0 ))
   done
