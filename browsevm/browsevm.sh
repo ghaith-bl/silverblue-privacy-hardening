@@ -83,6 +83,7 @@ INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good
 VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
 UNITS=(browsevm@mullvad.service browsevm@brave.service)
+SYSCPU=${BROWSEVM_SYSCPU:-/sys/devices/system/cpu}   # CPU topology (tests point it elsewhere)
 V=(virsh -q -c qemu:///system)
 TMPD=""
 trap '[[ -n $TMPD ]] && rm -rf "$TMPD"' EXIT
@@ -257,6 +258,24 @@ swap_in() {
   if (( ! $1 )); then rm -f "$BASE.old"; fi
 }
 
+# host CPUs whose core has no second hardware thread (a hybrid CPU: its efficiency cores;
+# SMT off or none: every CPU), as a cpuset "12,13,...". Nothing when fewer than 2: the
+# VM is then not pinned
+cpus_without_sibling() {
+  local f c sib out=()
+  for f in "$SYSCPU"/cpu[0-9]*/topology/thread_siblings_list; do
+    [[ -r $f ]] || continue
+    c=${f%/topology/*}
+    c=${c##*/cpu}
+    [[ $c =~ ^[0-9]+$ ]] || continue
+    if [[ -r $SYSCPU/cpu$c/online && $(< "$SYSCPU/cpu$c/online") != 1 ]]; then continue; fi
+    read -r sib < "$f" || continue
+    [[ $sib =~ ^[0-9]+$ ]] && out+=("$c")
+  done
+  (( ${#out[@]} >= 2 )) || return 0
+  printf '%s\n' "${out[@]}" | sort -n | paste -sd, -
+}
+
 vm_active() {
   local u
   for u in "${UNITS[@]}"; do systemctl is-active --quiet "$u" && return 0; done
@@ -409,7 +428,7 @@ put() {   # $1 mode, $2 source, $3 target
 }
 
 cmd_install() {
-  local user=${DAILY_USER:-} f st tmp
+  local user=${DAILY_USER:-} f st tmp cpus
   [[ $# -eq 0 ]] || die "install takes no option"
   [[ $EUID -eq 0 ]] || die "run with sudo"
   [[ -n $user ]] || die "who may open the VM? sudo DAILY_USER=<daily user> browsevm/browsevm.sh install"
@@ -438,8 +457,19 @@ cmd_install() {
   TMPD=$tmp
   install -d -m 0755 "$ETC" /usr/local/share/applications
 
-  # domain: the file libvirt got is kept in $ETC (what to look at, what to define again)
-  sed -e "s|@RUNIMG@|$RUNIMG|" -e "s|@NET@|$NET|" -e "s|@SOCK@|$SOCK|" "$HERE/domain.xml" > "$tmp/domain.xml"
+  # domain: the file libvirt got is kept in $ETC (what to look at, what to define again).
+  # CPUs: the VM's vCPUs and QEMU's threads only on cores without an SMT sibling
+  # (BROWSEVM_CPUSET=<cpuset> to choose, =none for no pinning)
+  cpus=${BROWSEVM_CPUSET:-$(cpus_without_sibling)}
+  if [[ -z $cpus || $cpus == none ]]; then
+    sed -e "s| cpuset='@CPUSET@'||" -e '/<cputune>/,/<\/cputune>/d' "$HERE/domain.xml" > "$tmp/domain.in"
+    warn "VM not pinned: no 2 host CPUs without an SMT sibling (or BROWSEVM_CPUSET=none)"
+  else
+    [[ $cpus =~ ^[0-9]+([,-][0-9]+)*$ ]] || die "BROWSEVM_CPUSET: a cpuset like 12-19 or 4,5,6 (or none)"
+    sed "s|@CPUSET@|$cpus|g" "$HERE/domain.xml" > "$tmp/domain.in"
+    ok "VM pinned to host CPUs $cpus (no SMT sibling: no hyperthread shared with host programs)"
+  fi
+  sed -e "s|@RUNIMG@|$RUNIMG|" -e "s|@NET@|$NET|" -e "s|@SOCK@|$SOCK|" "$tmp/domain.in" > "$tmp/domain.xml"
   if grep '@[A-Z]*@' "$tmp/domain.xml" >/dev/null; then die "domain.xml: a field was not filled"; fi
   put 0644 "$tmp/domain.xml" "$ETC/domain.xml"
   if [[ $st != gone ]]; then

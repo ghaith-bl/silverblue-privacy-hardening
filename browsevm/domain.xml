@@ -12,11 +12,23 @@
            read-write label, svirt_image_t + its MCS pair, while it runs.)
   display  SPICE on a unix socket only (no TCP, no GL), copy / paste and file transfer
            off; no spicevmc / vdagent channel at all. virtio tablet = the pointer
-           follows the viewer window without an agent.
+           follows the viewer window without an agent. No JPEG / zlib / Opus / video
+           streams: the viewer gets raw images and raw sound only (no codec in the
+           viewer for what the guest shows).
   sound    ich9, output codec only (no capture path into the guest), SPICE audio.
   removed  USB controller (so no USB redirection), memory balloon, serial console,
            guest agent channel, shared folders, smartcard.
   machine  q35 + BIOS, the same as the build.
+  cpu      the host's CPU model (host-passthrough) without VMX / SVM: the guest cannot
+           run VMs of its own, so the host kernel's nested-virtualization code is out of
+           its reach (that code runs in the host kernel, outside QEMU's sandbox). No
+           performance counters (pmu off): less precise timing for side channels.
+  pinning  cpuset = the host CPUs without an SMT sibling (browsevm.sh install finds them;
+           none: no pinning): the VM's vCPUs and QEMU's own threads never share a core's
+           hyperthreads with host programs. Time-sharing of a core stays possible.
+  memory   nosharepages: the guest's RAM is never merged with another VM's (KSM).
+  net      virtio-net inside QEMU (driver qemu), not the host kernel's vhost-net: what the
+           guest puts on its network queues is read inside QEMU's sandbox (svirt, seccomp).
   browser  SMBIOS OEM string "browsevm-browser mullvad|brave": browsevm-ctl sets it at
            every start (from the unit instance browsevm@<browser>.service), the guest
            reads it before its kiosk starts. One-way, from the host's own definition.
@@ -26,7 +38,13 @@
   <title>browsevm: throwaway browsing VM</title>
   <memory unit='GiB'>4</memory>
   <currentMemory unit='GiB'>4</currentMemory>
-  <vcpu placement='static'>2</vcpu>
+  <vcpu placement='static' cpuset='@CPUSET@'>2</vcpu>
+  <cputune>
+    <emulatorpin cpuset='@CPUSET@'/>
+  </cputune>
+  <memoryBacking>
+    <nosharepages/>
+  </memoryBacking>
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     <boot dev='hd'/>
@@ -42,8 +60,12 @@
     <acpi/>
     <apic/>
     <vmport state='off'/>
+    <pmu state='off'/>
   </features>
-  <cpu mode='host-passthrough'/>
+  <cpu mode='host-passthrough'>
+    <feature policy='disable' name='vmx'/>
+    <feature policy='disable' name='svm'/>
+  </cpu>
   <clock offset='utc'>
     <timer name='rtc' tickpolicy='catchup'/>
     <timer name='pit' tickpolicy='delay'/>
@@ -66,11 +88,16 @@
     <interface type='network'>
       <source network='@NET@'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
     </interface>
     <input type='tablet' bus='virtio'/>
     <graphics type='spice'>
       <listen type='socket' socket='@SOCK@'/>
       <image compression='off'/>
+      <jpeg compression='never'/>
+      <zlib compression='never'/>
+      <playback compression='off'/>
+      <streaming mode='off'/>
       <clipboard copypaste='no'/>
       <filetransfer enable='no'/>
     </graphics>
