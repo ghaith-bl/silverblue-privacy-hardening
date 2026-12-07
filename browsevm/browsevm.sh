@@ -15,8 +15,10 @@
 # build: Fedora minimal + cage + Mullvad Browser + Brave from browsevm.ks, network
 # "browse" (section browsevm). Both browsers come from their makers' own rpm
 # repositories, added in the kickstart's %post the way each documents it (repo file,
-# signature checked by dnf). Mullvad Browser is left as shipped (one look for everybody
-# who uses it) except its security level; Brave gets managed policies.
+# signature checked by dnf against a key whose fingerprint is pinned in the kickstart: a
+# key not pinned = nothing of that vendor installed = build not good). Mullvad Browser
+# is left as shipped (one look for everybody who uses it) except its security level;
+# Brave gets managed policies.
 # The base image is never booted for browsing: the VM runs on a throwaway
 # overlay.
 # --iso: installer (kernel, initrd, stage2) from a local Fedora Everything netinst ISO
@@ -325,10 +327,13 @@ cmd_newest() {
   return "$rc"
 }
 
-# good build = the install finished and both browsers are in the image
+# good build = the install finished, both vendors' keys matched the pinned fingerprints
+# (browsevm.ks) and both browsers are in the image
 build_good() {
   local log=$1
   [[ -f $log ]] && grep -a 'BROWSEVM: post done' "$log" >/dev/null &&
+    grep -a 'BROWSEVM: key mullvad pinned ok' "$log" >/dev/null &&
+    grep -a 'BROWSEVM: key brave pinned ok' "$log" >/dev/null &&
     grep -a 'BROWSEVM: browser mullvad-browser-' "$log" >/dev/null &&
     grep -a 'BROWSEVM: browser brave-browser-' "$log" >/dev/null
 }

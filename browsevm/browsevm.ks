@@ -15,7 +15,12 @@ rootpw --lock
 user --name=web --lock --gecos="browsevm"
 selinux --enforcing
 firewall --enabled
-bootloader --timeout=1 --append="quiet"
+# guest kernel (every attack on the host starts here): no slab merging, memory zeroed on
+# alloc / free, page allocator shuffled, kernel stack offset random per syscall, no
+# debugfs, no IPv6 at all. TERM dumb on the console and the serial port: no colours,
+# terminal queries or OSC 3008 marks from systemd in report runs (the browsing domain has
+# no serial port)
+bootloader --timeout=1 --append="quiet slab_nomerge init_on_alloc=1 init_on_free=1 page_alloc.shuffle=1 randomize_kstack_offset=on debugfs=off ipv6.disable=1 systemd.tty.term.console=dumb systemd.tty.term.ttyS0=dumb"
 zerombr
 clearpart --all --initlabel
 autopart --type=plain --nohome --noswap
@@ -41,6 +46,7 @@ dejavu-serif-fonts
 dejavu-sans-mono-fonts
 google-noto-sans-arabic-vf-fonts
 google-noto-naskh-arabic-vf-fonts
+gnupg2
 -openssh-server
 -qemu-guest-agent
 -spice-vdagent
@@ -50,25 +56,82 @@ google-noto-naskh-arabic-vf-fonts
 %post
 say() { echo "BROWSEVM: $*" > /dev/ttyS0; }
 
+# the browsers' signing keys, pinned. A key is never taken on first use: the key file
+# the vendor's repo file names is downloaded once, every primary key in it must be one
+# of the fingerprints below, else nothing of that vendor is installed (the build is not
+# good: the base stays as it was). dnf then reads the key from that checked local copy
+# only (gpgkey=file://...), gpgcheck forced on in every section of the repo file.
+# A compromised download server could otherwise hand out its own key with its own
+# packages. Fingerprints checked by hand 2026-12-07:
+# - Mullvad: its code signing key (mullvad.net "Verifying signatures"; the same key dnf
+#   imports from repository.mullvad.net/rpm/mullvad-keyring.asc)
+# - Brave: the three "Brave Linux Release" keys dnf imports from brave-core.asc (Brave's
+#   signing keys page shows the key blocks, no fingerprints) + Brave's 2018 key (expired
+#   2025, may still be in the file). A new vendor key = the build stops: compare it with
+#   the vendor's page, then add it here
+KEYDIR=/etc/pki/rpm-gpg
+MULLVAD_FPRS="A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF"
+BRAVE_FPRS="B2A3DCA350E67256740DF904DE4EC67BE4B0DCA0 47D32A74E9A9E013A4B4926C68D513D36A73CD96
+            DBF1A116C220B8C7164F98230686B78420038257 D8BAD4DE7EE17AF52A834B2D0BB75829C2D4E821"
+# $1 name, $2 repo file, $3 pinned fingerprints. 0 = $KEYDIR/browsevm-$1.asc
+# holds only pinned keys and every section of the repo file points at it
+pin_key() {
+  local name=$1 repo=$2 pins url g f seen=0 bad="" all=""
+  pins=" $(echo $3) "
+  url=$(sed -n 's/^gpgkey *= *//p' "$repo" | head -n 1 | awk '{ print $1 }')
+  case $url in
+    https://*) ;;
+    *) say "KEY $name: no https gpgkey line in the repo file"; return 1 ;;
+  esac
+  g=$(mktemp -d)
+  if ! curl -fsSL --retry 3 --max-time 60 -o "$g/key.asc" "$url"; then
+    say "KEY $name: key file not downloaded ($url)"; rm -rf "$g"; return 1
+  fi
+  for f in $(gpg --homedir "$g" --batch --no-autostart --with-colons --show-keys "$g/key.asc" 2>/dev/null |
+             awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10 } { p = 0 }'); do
+    seen=$((seen + 1))
+    all="$all $f"
+    case $pins in *" $f "*) ;; *) bad="$bad $f" ;; esac
+  done
+  if [ "$seen" -eq 0 ] || [ -n "$bad" ]; then
+    say "KEY $name MISMATCH: in the file:${all:- none}; not pinned:${bad:- none} - nothing of $name installed"
+    rm -rf "$g"; return 1
+  fi
+  # dnf gets gpg's export of the pinned keys, not the downloaded file: anything gpg did
+  # not read as a key (another key format, extra data) never reaches rpm's own parser
+  gpg --homedir "$g" --batch --no-autostart --quiet --import "$g/key.asc" 2>/dev/null &&
+    gpg --homedir "$g" --batch --no-autostart --armor --export $all > "$g/pinned.asc" 2>/dev/null
+  f=$(gpg --homedir "$g" --batch --no-autostart --with-colons --show-keys "$g/pinned.asc" 2>/dev/null |
+      awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10 } { p = 0 }' | sort | tr '\n' ' ')
+  if [ "$f" != "$(printf '%s\n' $all | sort | tr '\n' ' ')" ]; then
+    say "KEY $name: export of the pinned keys failed (got: ${f:-nothing}) - nothing of $name installed"
+    rm -rf "$g"; return 1
+  fi
+  install -D -m 0644 "$g/pinned.asc" "$KEYDIR/browsevm-$name.asc"
+  rm -rf "$g"
+  # every section: gpgcheck on, this local key only (continuation lines dropped too: a
+  # second key URL could hide in one)
+  sed -i -e '/^[[:space:]]/d' -e '/^gpgcheck[ =]/d' -e '/^pkg_gpgcheck[ =]/d' -e '/^gpgkey[ =]/d' \
+         -e "s|^\(\[.*\]\)\$|\1\ngpgcheck=1\ngpgkey=file://$KEYDIR/browsevm-$name.asc|" "$repo"
+  say "key $name pinned ok:$all"
+}
+
 # the browser: Mullvad Browser from Mullvad's own rpm repository, the way Mullvad
 # documents it for Fedora (its repo file, then dnf install). Installed here with dnf so
-# the package's signature is checked: gpgcheck is forced on in the repo file whatever it
-# says, and a file without a gpgkey line is refused. dnf takes Mullvad's key from that
-# URL (same site, over TLS: the trust is Mullvad's web server, as in their own guide).
+# the package's signature is checked against the pinned key (above).
 # Left as shipped except the security level (below, the kiosk's profile): any other
 # setting of ours would make this browser different from everybody else's, and looking
 # the same is what it is for.
 mb=""
 repo=/etc/yum.repos.d/mullvad.repo
 if curl -fsSL --retry 3 --max-time 60 -o "$repo" https://repository.mullvad.net/rpm/stable/mullvad.repo &&
-   grep -q '^gpgkey *= *https://' "$repo"; then
-  sed -i -e '/^gpgcheck[ =]/d' -e '/^pkg_gpgcheck[ =]/d' -e 's/^\(\[.*\]\)$/\1\ngpgcheck=1/' "$repo"
-  say "browser repo key $(sed -n 's/^gpgkey *= *//p' "$repo" | head -n 1), gpgcheck $(grep -c '^gpgcheck=1' "$repo")"
+   pin_key mullvad "$repo" "$MULLVAD_FPRS"; then
+  say "browser repo gpgcheck $(grep -c '^gpgcheck=1' "$repo"), key $(sed -n 's/^gpgkey=//p' "$repo" | sort -u | tr '\n' ' ')"
   dnf -y install mullvad-browser > /tmp/mullvad-install.log 2>&1
   mb=$(rpm -q mullvad-browser 2>/dev/null) || mb=""
 else
   rm -f "$repo"
-  echo "repo file not downloaded, or without a gpgkey line" > /tmp/mullvad-install.log
+  echo "repo file not downloaded, or its key not a pinned one" > /tmp/mullvad-install.log
 fi
 if [ -n "$mb" ]; then
   say "browser $mb"
@@ -85,20 +148,19 @@ rm -f /tmp/mullvad-install.log
 
 # the second browser: Brave from Brave's own rpm repository, the way Brave documents it
 # for Fedora Atomic (its repo file into /etc/yum.repos.d, then install). Same rules as
-# above: gpgcheck forced on, a repo file without a gpgkey line refused. Chosen per start
-# by the host (browsevm-select below): more sites work in it (fingerprint randomized per
-# site instead of one look for everybody).
+# above: gpgcheck forced on, the pinned key only. Chosen per start by the host
+# (browsevm-select below): more sites work in it (fingerprint randomized per site
+# instead of one look for everybody).
 bb=""
 repo=/etc/yum.repos.d/brave-browser.repo
 if curl -fsSL --retry 3 --max-time 60 -o "$repo" https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo &&
-   grep -q '^gpgkey *= *https://' "$repo"; then
-  sed -i -e '/^gpgcheck[ =]/d' -e '/^pkg_gpgcheck[ =]/d' -e 's/^\(\[.*\]\)$/\1\ngpgcheck=1/' "$repo"
-  say "brave repo key $(sed -n 's/^gpgkey *= *//p' "$repo" | head -n 1), gpgcheck $(grep -c '^gpgcheck=1' "$repo")"
+   pin_key brave "$repo" "$BRAVE_FPRS"; then
+  say "brave repo gpgcheck $(grep -c '^gpgcheck=1' "$repo"), key $(sed -n 's/^gpgkey=//p' "$repo" | sort -u | tr '\n' ' ')"
   dnf -y install brave-browser > /tmp/brave-install.log 2>&1
   bb=$(rpm -q brave-browser 2>/dev/null) || bb=""
 else
   rm -f "$repo"
-  echo "repo file not downloaded, or without a gpgkey line" > /tmp/brave-install.log
+  echo "repo file not downloaded, or its key not a pinned one" > /tmp/brave-install.log
 fi
 if [ -n "$bb" ]; then
   say "browser $bb"
@@ -199,6 +261,23 @@ cat > /etc/brave/policies/managed/browsevm.json <<'POLICY'
 POLICY
 chmod 0644 /etc/brave/policies/managed/browsevm.json
 say "brave policies $(grep -c '^  "' /etc/brave/policies/managed/browsevm.json) keys, JIT $(sed -n 's/.*"DefaultJavaScriptJitSetting": *\([0-9]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json) (2 = off), Web Discovery $(sed -n 's/.*"BraveWebDiscoveryEnabled": *\([a-z]*\).*/\1/p' /etc/brave/policies/managed/browsevm.json)"
+
+# guest kernel settings (the kernel arguments are on the bootloader line above). User
+# namespaces stay: both browsers' sandboxes need them.
+cat > /etc/sysctl.d/90-browsevm.conf <<'SYSCTL'
+# browsevm guest kernel (docs/browsevm.md): less for a page that reached the guest
+kernel.io_uring_disabled = 2
+kernel.unprivileged_bpf_disabled = 1
+vm.unprivileged_userfaultfd = 0
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.kexec_load_disabled = 1
+kernel.yama.ptrace_scope = 2
+kernel.sysrq = 0
+dev.tty.ldisc_autoload = 0
+SYSCTL
+chmod 0644 /etc/sysctl.d/90-browsevm.conf
+say "guest sysctl file $(grep -c '^[a-z]' /etc/sysctl.d/90-browsevm.conf) keys"
 
 # kiosk: cage on tty1 as user web, the browser full screen, restarted when closed.
 # Unit from cage's wiki "Starting Cage on boot with systemd". pixman = CPU renderer.
@@ -550,6 +629,7 @@ say "cage unit $(systemctl is-enabled cage@tty1.service)"
 say "consoles kmsconvt@ $(systemctl is-enabled kmsconvt@tty1.service 2>&1 | tail -n 1), getty@ $(systemctl is-enabled getty@tty1.service 2>&1 | tail -n 1), serial-getty@ $(systemctl is-enabled serial-getty@ttyS0.service 2>&1 | tail -n 1)"
 say "report unit $(systemctl is-enabled browsevm-report.service 2>&1 | tail -n 1), browser select unit $(systemctl is-enabled browsevm-select.service 2>&1 | tail -n 1)"
 say "kiosk script $(test -x /usr/local/bin/browsevm-kiosk && echo present || echo MISSING)"
+say "kernel args $(sed -n 's/^options //p' /boot/loader/entries/*.conf 2>/dev/null | head -n 1 | tr ' ' '\n' | grep -E '^(slab_nomerge|init_on_alloc|init_on_free|page_alloc|randomize_kstack|debugfs|ipv6|systemd\.tty)' | tr '\n' ' ')"
 say "release $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 say "post done"
 %end
