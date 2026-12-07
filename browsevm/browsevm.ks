@@ -414,8 +414,9 @@ id -Z > "$S/context" 2>&1
 if [ "$B" = brave ]; then
   plat=x11
   [ -n "${DISPLAY:-}" ] || plat=wayland
+  u=$(cat /run/browsevm-start-url 2>/dev/null)
   brave-browser --no-first-run --no-default-browser-check --disable-gpu \
-    --ozone-platform="$plat" --user-data-dir=/home/web/.browsevm/brave
+    --ozone-platform="$plat" --user-data-dir=/home/web/.browsevm/brave ${u:+"$u"}
   while pgrep -u "$me" -f 'brave.com/brave/brave' >/dev/null; do sleep 2; done
   exit 0
 fi
@@ -553,9 +554,13 @@ done
 sleep 20
 B=$(cat /run/browsevm-browser 2>/dev/null)
 # Brave's filter list components: <id> = the component's directory in the data directory
-# (name of the list in the report : its catalog UUID : component id); downloaded after the
-# start, so wait up to 90 s for all of them
-AB="default:-:iodkpdagapdfkphljnddpjlldadblomo
+# (name of the list in the report : its catalog UUID or - : component id). Brave starts
+# its ad-block service at the first web page (brave-core: ad_block_service() is made on
+# first use), then fetches the list catalog, then the lists: a report run with probes
+# opens one page (browsevm-select), so wait up to 120 s for all of them
+AB="catalog:-:gkboaolpopklhgplhaaiboijnklogmbc
+resources:-:mfddibmblmbccpadfndgakiopmmhebop
+default:-:iodkpdagapdfkphljnddpjlldadblomo
 annoyances:67E792D4-AE03-4D1A-9EDE-80E01C81F9B8:omoaeaghhgmiojkeaemjkpkmelmalbgo
 tracking-urls:E2FA7D98-0BD5-493E-8AF4-950604ADE9CB:acjngemejiflkehbcbomjgkbfhjlgioh
 arabic:9FCEECEC-52B4-4487-8E57-8781E82C91D0:mpgdjfnjjmglioiflfioiappfbdbkeno
@@ -563,7 +568,7 @@ social:7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD:nbkknaieglghmocpollinelcggiehfco
 newsletter:690FF3B4-8B6B-4709-8505-FEC6643D7BD9:kdddfellohomdnfkdhombbddhojklibj"
 BD=/home/web/.browsevm/brave
 if [ "$B" = brave ]; then
-  for _ in $(seq 18); do
+  for _ in $(seq 24); do
     miss=0
     for e in $AB; do [ -d "$BD/${e##*:}" ] || miss=1; done
     [ "$miss" = 0 ] && break
@@ -629,11 +634,12 @@ fi
   echo
   [ -d "$BD/Default" ] && echo "BRAVE-PROFILE present" || echo "BRAVE-PROFILE missing"
   echo "-- Brave filter lists: Local State (brave.ad_block.regional_filters) + list components"
+  echo "start page: $(cat /run/browsevm-start-url 2>/dev/null || echo none); data directory: $(ls -A "$BD" 2>/dev/null | wc -l) entries"
   ls_f="$BD/Local State"
   for e in $AB; do
     n=${e%%:*}; r=${e#*:}; u=${r%%:*}; c=${r#*:}
     if [ "$u" = - ]; then
-      st=catalog-default
+      st=always
     else
       st=$(grep -o "\"$u\": *{\"enabled\": *[a-z]*}" "$ls_f" 2>/dev/null | grep -o 'true\|false' | head -n 1)
     fi
@@ -642,7 +648,9 @@ fi
   done
   # the main exploit mitigations of every renderer (the processes that run the pages):
   # V8 JIT off (--jitless in --js-flags, from DefaultJavaScriptJitSetting 2), seccomp-bpf
-  # filter (Seccomp 2), own pid namespace (NSpid depth >= 1), no_new_privs
+  # filter (Seccomp 2), own pid namespace (NSpid depth >= 1), no_new_privs. Chromium keeps
+  # JIT for brave:// / chrome-untrusted:// pages (IsJitDisabledForSite: web schemes
+  # only): the new tab page's renderers have no --jitless, a web site's has
   echo "-- Brave renderers"
   nr=0; nj=0; nsc=0; npn=0
   for p in $(pgrep -u web -f -- '--type=renderer'); do
@@ -748,13 +756,22 @@ systemctl enable browsevm-report.service >/dev/null 2>&1
 # Anything else, or nothing: Mullvad Browser.
 cat > /usr/local/sbin/browsevm-select <<'SELECT'
 #!/bin/bash
-b=$(tr -c '[:print:]' '\n' < /sys/firmware/dmi/entries/11-0/raw 2>/dev/null |
-    grep -o 'browsevm-browser [a-z]*' | head -n 1)
+dmi=${BROWSEVM_DMI:-/sys/firmware/dmi/entries/11-0/raw}
+run=${BROWSEVM_RUN:-/run}
+oem=$(tr -c '[:print:]' '\n' < "$dmi" 2>/dev/null)
+b=$(printf '%s\n' "$oem" | grep -o 'browsevm-browser [a-z]*' | head -n 1)
 b=${b#browsevm-browser }
 case $b in brave) ;; *) b=mullvad ;; esac
-echo "$b" > /run/browsevm-browser
-echo "BROWSEVM_BROWSER=$b" > /run/browsevm-browser.env
-chmod 0644 /run/browsevm-browser /run/browsevm-browser.env
+echo "$b" > "$run/browsevm-browser"
+echo "BROWSEVM_BROWSER=$b" > "$run/browsevm-browser.env"
+# a report run with probes: Brave opens one web page (Mullvad's own check page, as the
+# probes): starts Brave's ad-block service and gives the report a renderer of a web site
+rm -f "$run/browsevm-start-url"
+if printf '%s\n' "$oem" | grep -q 'browsevm-probe'; then
+  echo "https://am.i.mullvad.net/" > "$run/browsevm-start-url"
+  chmod 0644 "$run/browsevm-start-url"
+fi
+chmod 0644 "$run/browsevm-browser" "$run/browsevm-browser.env"
 SELECT
 chmod 0755 /usr/local/sbin/browsevm-select
 cat > /etc/systemd/system/browsevm-select.service <<'UNIT'

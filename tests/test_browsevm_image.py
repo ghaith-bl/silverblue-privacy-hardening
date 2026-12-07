@@ -292,6 +292,53 @@ class ImageFiles(unittest.TestCase):
         self.assertEqual(calls, '')
         self.assertIn('report run, no poweroff', r.stdout)
 
+    def run_select(self, oem, stale=False):
+        with tempfile.TemporaryDirectory() as d:
+            dmi = os.path.join(d, 'raw')
+            with open(dmi, 'wb') as f:
+                f.write(b'\x0b\x05\x2a\x00\x02' + b'\x00'.join(x.encode() for x in oem) + b'\x00\x00')
+            run = os.path.join(d, 'run')
+            os.mkdir(run)
+            if stale:
+                with open(os.path.join(run, 'browsevm-start-url'), 'w', encoding='ascii') as f:
+                    f.write('https://old.example/\n')
+            r = subprocess.run(['bash', '-c', heredoc('SELECT')], capture_output=True, text=True,
+                               timeout=30, env=dict(ENV, BROWSEVM_DMI=dmi, BROWSEVM_RUN=run))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = {}
+            for name in ('browsevm-browser', 'browsevm-browser.env', 'browsevm-start-url'):
+                path = os.path.join(run, name)
+                if os.path.exists(path):
+                    out[name] = open(path, encoding='ascii').read()
+            return out
+
+    def test_select_report_run_with_probes_opens_one_page(self):
+        got = self.run_select(['browsevm-browser brave', 'browsevm-probe 192.0.2.1:53'])
+        self.assertEqual(got['browsevm-browser'], 'brave\n')
+        self.assertEqual(got['browsevm-browser.env'], 'BROWSEVM_BROWSER=brave\n')
+        self.assertEqual(got['browsevm-start-url'], 'https://am.i.mullvad.net/\n')
+
+    def test_select_normal_start_opens_no_page(self):
+        got = self.run_select(['browsevm-browser brave'], stale=True)
+        self.assertEqual(got['browsevm-browser'], 'brave\n')
+        self.assertNotIn('browsevm-start-url', got)
+        got = self.run_select(['something else'])
+        self.assertEqual(got['browsevm-browser'], 'mullvad\n')
+        self.assertNotIn('browsevm-start-url', got)
+
+    def test_kiosk_passes_the_start_page_to_brave_only(self):
+        k = heredoc('KIOSK')
+        self.assertIn('u=$(cat /run/browsevm-start-url 2>/dev/null)', k)
+        self.assertIn('--user-data-dir=/home/web/.browsevm/brave ${u:+"$u"}', k)
+        self.assertEqual(k.count('browsevm-start-url'), 1)
+
+    def test_report_waits_for_catalog_and_resources(self):
+        ab = re.search(r'^AB="(.*?)"$', heredoc('REPORT'), re.S | re.M).group(1).split()
+        ids = {e.split(':')[0]: e.split(':')[2] for e in ab}
+        self.assertEqual(ids['catalog'], 'gkboaolpopklhgplhaaiboijnklogmbc')
+        self.assertEqual(ids['resources'], 'mfddibmblmbccpadfndgakiopmmhebop')
+        self.assertEqual(ids['default'], 'iodkpdagapdfkphljnddpjlldadblomo')
+
     def test_report_shows_the_kiosk_log(self):
         self.assertIn('journalctl -b -u cage@tty1.service', heredoc('REPORT'))
 

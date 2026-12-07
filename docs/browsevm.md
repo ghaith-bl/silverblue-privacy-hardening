@@ -213,6 +213,10 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   `brave.ad_block.regional_filters` = `{<list uuid>: {"enabled": true}}` (pref name from
   brave-core `prefs::kAdBlockRegionalFilters`, UUIDs from brave/adblock-resources
   `filter_lists/list_catalog.json`)
+- when the lists are there: Brave starts its ad-block service at the first web page
+  (brave-core `ad_block_service()` is made on first use, not at startup), then fetches
+  the list catalog, then the lists (default ones included). Every start has a fresh data
+  directory: the first page of a start may load before the lists are in (seconds)
 - Brave in the kiosk: `brave-browser --no-first-run --no-default-browser-check
   --disable-gpu --ozone-platform=x11 --user-data-dir=/home/web/.browsevm/brave` (Wayland
   without Xwayland), throwaway like the rest. Its sandbox: user namespaces (the setuid
@@ -556,11 +560,19 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
   `extension-preferences.json` is there
 - Brave: its command line, number of policy keys, the JIT / optimizer / telemetry /
   download / restore lines of the policy file, `BRAVE-PROFILE present` (its data
-  directory was made); `ADBLOCK <list> enabled true|false|missing component
-  <version>|none` per extra list (the report waits up to 90 s for the list components);
-  `RENDERER pid <n> jitless yes|no seccomp <n> pidns-depth <n> nnp <n> js-flags <...>` per
-  renderer (the processes that run pages: V8 without JIT, seccomp-bpf filter = 2, own pid
-  namespace = depth >= 1) and `RENDERERS <n> jitless <n> seccomp2 <n> own-pidns <n>`
+  directory was made); `start page: ...`; `ADBLOCK <list> enabled
+  true|false|missing|always component <version>|none` for the list catalog, the
+  resources, the default list and each extra list (the report waits up to 120 s for the
+  components); `RENDERER pid <n> jitless yes|no seccomp <n> pidns-depth <n> nnp <n>
+  js-flags <...>` per renderer (the processes that run pages: V8 without JIT, seccomp-bpf
+  filter = 2, own pid namespace = depth >= 1) and `RENDERERS <n> jitless <n> seccomp2 <n>
+  own-pidns <n>`. Chromium keeps JIT for brave:// and chrome-untrusted:// pages
+  (`IsJitDisabledForSite`: web schemes only): the new tab page's renderers show
+  `jitless no`, a web site's renderer `jitless yes`
+- a report run with probes opens one web page in Brave, `https://am.i.mullvad.net/`
+  (Mullvad's own check page, as the probes; written by browsevm-select to
+  `/run/browsevm-start-url` when the OEM strings hold `browsevm-probe`): it starts
+  Brave's ad-block service and gives the report a web site's renderer
 - every report: `CAGE-LIMIT` (start limit + OnFailure of the kiosk unit), `SEBOOL
   user_exec_content --> off`, `SEMODULE browsevm_map present`, `SYSCTL <key> <value>` for
   the guest sysctl file, `CMDLINE` (kernel arguments), `IPV6 off`, `FIREWALLD active zone
