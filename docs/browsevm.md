@@ -55,6 +55,20 @@ beta (2026-11-18).
   policy `browsevm-nat-out` ACCEPT (hostfw + Mullvad decide where). Same shape as
   libvirt's own `libvirt.zone`, `libvirt-to-host.policy`, `libvirt-nat-out.policy`
 - kvmlan marks the bridge: lease + DNS with Mullvad's Allow LAN off
+- DNS (2026-12-07): the network's dnsmasq has one upstream, the VPN's resolver inside the
+  tunnel (`<dns><forwarder addr=...>` = `vpn_dns4` of `/etc/hostfw/local.conf`; libvirt
+  writes `server=` + `no-resolv`), never the host's resolver: with the host's resolved
+  as upstream, host and VM shared one cache and a page could time a lookup to learn what
+  the host had looked up lately (admin facts 2026-12-07: resolved's transactions grew
+  during a VM run). The VPN resolver is shared by all of the VPN's users. A new
+  `vpn_dns4` (another resolver, content blocking): run the section again, VM off
+- DNS rebinding (OWASP): `dnsmasq:option stop-dns-rebind` drops answers with a private /
+  loopback address from upstream (a public name pointed at the VPN gateway or a LAN address).
+  Second layer behind hostfw's `lan4` rule
+- `stp='off'`: one VM on the bridge, no loop possible: the host's bridge code has
+  nothing to learn from BPDUs the guest sends
+- an existing network is defined again when one of these is missing (VM off; in use:
+  the section warns and changes nothing)
 - Mullvad disconnected = no internet in the VM
 
 ## Base image (step 2, built)

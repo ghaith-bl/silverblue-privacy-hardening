@@ -9,7 +9,8 @@
 # Load:    sudo hostfw sync
 # Check:   sudo hostfw status                  (local.conf: ok)
 #
-# Mullvad resolver inside the tunnel (connected):
+# Mullvad resolver inside the tunnel (connected); also the only DNS upstream of the
+# browsing VM (harden-workstation.sh browsevm: run it again after a change):
 #   resolvectl dns wg0-mullvad
 #vpn_dns4 <address>
 #

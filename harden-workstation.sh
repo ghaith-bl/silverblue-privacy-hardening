@@ -86,6 +86,8 @@ MULLVAD_VM_BRIDGES=(virbr0 virbr-browse)  # kvmlan section: libvirt bridges outs
 BROWSEVM_BRIDGE="virbr-browse"  # browsevm section: bridge of libvirt network "browse" (same name as
                              # if_vm_iso in firewall/hostfw.nft and in MULLVAD_VM_BRIDGES)
 BROWSEVM_NET="192.168.123"   # browsevm section: /24 of that network (host .1, DHCP .10-.20)
+HOSTFW_LOCAL="/etc/hostfw/local.conf"  # browsevm section: its vpn_dns4 (the VPN's resolver inside
+                             # the tunnel) is the only upstream of the VM's DNS
 SVIRT_OFF_BOOLEANS=(virt_use_usb virt_use_nfs)  # svirt section: SELinux booleans turned off (what
                              # every VM process may reach on the host); () = leave them
 USBGUARD_BLOCK_BLUETOOTH="yes" # usbguard section: USB Bluetooth adapters blocked in the rules
@@ -1842,8 +1844,13 @@ fw_policy() {
 ## NAT network "browse" on BROWSEVM_BRIDGE, firewalld zone "browsevm" + policies (DHCP + DNS
 ## to the host, nothing else), hostfw if_vm_iso (tunnel only, never a lab VM or the LAN), kvmlan
 ## marks (lease with Allow LAN off). Not autostarted: the VM unit starts it.
+## DNS (2026-12-07): the VM's dnsmasq asks the VPN's resolver straight (vpn_dns4 of hostfw's
+## local.conf), never the host's resolver: a page timing lookups learned what the host had
+## looked up lately (shared cache). Answers with a private / loopback address are dropped
+## (dnsmasq stop-dns-rebind: DNS rebinding, OWASP). STP off: one VM on the bridge, nothing for
+## the host's bridge code to learn from the guest's BPDUs.
 sec_browsevm() {
-  local zone=browsevm net=browse xml=/etc/browsevm/network.xml want have rule
+  local zone=browsevm net=browse xml=/etc/browsevm/network.xml want have rule dns cur
   if ! command -v virsh >/dev/null || ! command -v firewall-cmd >/dev/null; then
     warn "virsh or firewall-cmd missing - skipped"; return 0
   fi
@@ -1901,18 +1908,30 @@ sec_browsevm() {
     else warn "firewall-cmd --reload failed"; fi
   fi
 
+  # the VPN's resolver inside the tunnel: the VM's only DNS upstream
+  dns=$(awk '$1 == "vpn_dns4" { split($2, a, ","); print a[1]; exit }' "$HOSTFW_LOCAL" 2>/dev/null || true)
+  if [[ ! $dns =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    warn "no vpn_dns4 in $HOSTFW_LOCAL (firewall/hostfw.local.example): network $net not written"; return 0
+  fi
+
   # libvirt network: NAT, own bridge in that zone, no autostart, no IPv6
   write_file "$xml" 0644 <<EOF
 <!-- harden-workstation.sh browsevm: network of the throwaway browsing VM -->
-<network>
+<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
   <name>$net</name>
   <forward mode='nat'/>
-  <bridge name='$BROWSEVM_BRIDGE' stp='on' delay='0' zone='$zone'/>
+  <bridge name='$BROWSEVM_BRIDGE' stp='off' delay='0' zone='$zone'/>
+  <dns>
+    <forwarder addr='$dns'/>
+  </dns>
   <ip address='$BROWSEVM_NET.1' prefix='24'>
     <dhcp>
       <range start='$BROWSEVM_NET.10' end='$BROWSEVM_NET.20'/>
     </dhcp>
   </ip>
+  <dnsmasq:options>
+    <dnsmasq:option value='stop-dns-rebind'/>
+  </dnsmasq:options>
 </network>
 EOF
   if virsh -q -c qemu:///system net-info "$net" >/dev/null 2>&1; then
@@ -1920,7 +1939,26 @@ EOF
     if [[ $have != "$BROWSEVM_BRIDGE" ]]; then
       warn "network $net exists with bridge '$have', not $BROWSEVM_BRIDGE - not touched"; return 0
     fi
-    log "libvirt network $net exists (bridge $have)"
+    cur=$(virsh -q -c qemu:///system net-dumpxml --inactive "$net" 2>/dev/null || true)
+    if [[ $cur == *"<forwarder addr='$dns'/>"* && $cur == *"stp='off'"* && $cur == *"value='stop-dns-rebind'"* ]]; then
+      log "libvirt network $net up to date (bridge $have, DNS via $dns only, rebind answers dropped, STP off)"
+    elif virsh -q -c qemu:///system net-info "$net" | grep -E '^Active: *yes' >/dev/null; then
+      warn "network $net is in use (the VM or a build): DNS / STP change not made, run this section again with the VM off"
+    elif ! virsh -q -c qemu:///system net-undefine "$net" >/dev/null; then
+      warn "network $net: virsh net-undefine failed, not changed"; return 0
+    elif virsh -q -c qemu:///system net-define --validate "$xml" >/dev/null; then
+      log "libvirt network $net defined again: DNS via $dns only, rebind answers dropped, STP off"
+      changed "libvirt network $net (DNS upstream, rebind, STP)"
+    else
+      # the network as it was, so the VM still starts
+      printf '%s\n' "$cur" > "$xml.old"
+      if virsh -q -c qemu:///system net-define "$xml.old" >/dev/null; then
+        warn "network $net: the new definition was refused, the old one is back ($xml.old)"
+      else
+        warn "network $net: neither the new nor the old definition was taken: sudo virsh net-define $xml"
+      fi
+      return 0
+    fi
   else
     virsh -q -c qemu:///system net-define "$xml" >/dev/null ||
       { warn "virsh net-define $xml failed"; return 0; }
