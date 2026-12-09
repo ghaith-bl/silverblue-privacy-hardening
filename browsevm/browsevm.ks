@@ -544,6 +544,42 @@ cat > /usr/local/sbin/browsevm-report <<'REPORT'
 P=/home/web/.browsevm/profile
 S=/home/web/.browsevm/state
 BP='mullvad-?browser|brave.com/brave/brave'
+# --- report functions (the tests run them on made-up directories)
+# list_version <dir>: the installed version of a Brave component. Chromium's component
+# installer makes the component's directory when the component is registered; the
+# version directory (with its manifest.json) is moved in when the download is
+# installed, so only that counts
+list_version() {
+  local m
+  for m in "$1"/*/manifest.json; do
+    [ -e "$m" ] && basename "$(dirname "$m")"
+  done | sort -V | tail -n 1
+}
+# renderer_line <pid> [<proc dir>]: one RENDERER line. A child of Chromium's zygote has
+# its whole command line as one string, the switches joined by spaces
+# (base::SetProcessTitleFromCommandLine), so --js-flags is looked for in the joined
+# text. exec-anon = executable memory without a file behind it (JIT code): none with
+# --jitless, V8 then allocates no executable memory at all; ? = maps not readable
+renderer_line() {
+  local d=${2:-/proc/$1} cl jf j sc dep nn m xa
+  cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+  cl=${cl% }
+  jf=$(printf '%s\n' "$cl" | grep -o -e '--js-flags=[^ ]*' | head -n 1)
+  jf=${jf#--js-flags=}
+  case ",$jf," in *,--jitless,*) j=yes ;; *) j=no ;; esac
+  sc=$(sed -n 's/^Seccomp:[[:space:]]*//p' "$d/status" 2>/dev/null)
+  dep=$(awk '/^NSpid:/ { print NF - 2 }' "$d/status" 2>/dev/null)
+  nn=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' "$d/status" 2>/dev/null)
+  m=$(cat "$d/maps" 2>/dev/null)
+  if [ -n "$m" ]; then
+    xa=$(printf '%s\n' "$m" |
+      awk '$2 ~ /x/ && (NF < 6 || $6 ~ /^(\[anon:|\/memfd:|\/dev\/zero)/) { n++ } END { print n + 0 }')
+  else
+    xa='?'
+  fi
+  echo "RENDERER pid $1 jitless $j seccomp ${sc:-?} pidns-depth ${dep:-?} nnp ${nn:-?} exec-anon $xa cmdline ${#cl} js-flags ${jf:-none}"
+}
+# --- end of report functions
 # Mullvad Browser's first start is headless (up to about a minute): wait for the window.
 # The choice is read again every round (written by browsevm-select before cage starts).
 for _ in $(seq 30); do
@@ -556,8 +592,10 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
 # Brave's filter list components: <id> = the component's directory in the data directory
 # (name of the list in the report : its catalog UUID or - : component id). Brave starts
 # its ad-block service at the first web page (brave-core: ad_block_service() is made on
-# first use), then fetches the list catalog, then the lists: a report run with probes
-# opens one page (browsevm-select), so wait up to 120 s for all of them
+# first use), then fetches the list catalog, then the lists, one download after the
+# other: a report run with probes opens one page (browsevm-select), so then wait up to
+# 240 s for an installed version of each, and note when each came (seconds after
+# Brave's start, at most 5 s late). Without a page there is nothing to wait for
 AB="catalog:-:gkboaolpopklhgplhaaiboijnklogmbc
 resources:-:mfddibmblmbccpadfndgakiopmmhebop
 default:-:iodkpdagapdfkphljnddpjlldadblomo
@@ -567,10 +605,18 @@ arabic:9FCEECEC-52B4-4487-8E57-8781E82C91D0:mpgdjfnjjmglioiflfioiappfbdbkeno
 social:7911A1CB-304E-4CDB-ABB3-E2A94A37E4DD:nbkknaieglghmocpollinelcggiehfco
 newsletter:690FF3B4-8B6B-4709-8505-FEC6643D7BD9:kdddfellohomdnfkdhombbddhojklibj"
 BD=/home/web/.browsevm/brave
-if [ "$B" = brave ]; then
-  for _ in $(seq 24); do
+declare -A AT
+if [ "$B" = brave ] && [ -s /run/browsevm-start-url ]; then
+  p=$(pgrep -u web -o -f 'brave.com/brave/brave')
+  et=$(ps -o etimes= -p "${p:-0}" 2>/dev/null | tr -d ' ')
+  t0=$(( $(date +%s) - ${et:-0} ))
+  for _ in $(seq 48); do
     miss=0
-    for e in $AB; do [ -d "$BD/${e##*:}" ] || miss=1; done
+    for e in $AB; do
+      n=${e%%:*}
+      [ -n "${AT[$n]}" ] && continue
+      if [ -n "$(list_version "$BD/${e##*:}")" ]; then AT[$n]=$(( $(date +%s) - t0 )); else miss=1; fi
+    done
     [ "$miss" = 0 ] && break
     sleep 5
   done
@@ -643,29 +689,29 @@ fi
     else
       st=$(grep -o "\"$u\": *{\"enabled\": *[a-z]*}" "$ls_f" 2>/dev/null | grep -o 'true\|false' | head -n 1)
     fi
-    v=$(ls -1 "$BD/$c" 2>/dev/null | sort -V | tail -n 1)
-    echo "ADBLOCK $n enabled ${st:-missing} component ${v:-none}"
+    v=$(list_version "$BD/$c")
+    echo "ADBLOCK $n enabled ${st:-missing} component ${v:-none} after ${AT[$n]:--} s"
   done
   # the main exploit mitigations of every renderer (the processes that run the pages):
-  # V8 JIT off (--jitless in --js-flags, from DefaultJavaScriptJitSetting 2), seccomp-bpf
-  # filter (Seccomp 2), own pid namespace (NSpid depth >= 1), no_new_privs. Chromium keeps
-  # JIT for brave:// / chrome-untrusted:// pages (IsJitDisabledForSite: web schemes
-  # only): the new tab page's renderers have no --jitless, a web site's has
+  # V8 JIT off (--jitless in --js-flags, from DefaultJavaScriptJitSetting 2; then no
+  # executable memory of its own), seccomp-bpf filter (Seccomp 2), own pid namespace
+  # (NSpid depth >= 1), no_new_privs. Chromium keeps JIT for brave:// /
+  # chrome-untrusted:// pages (IsJitDisabledForSite: web schemes only) and starts a
+  # spare renderer before it knows the site (no flags): a web site's renderer has it
   echo "-- Brave renderers"
-  nr=0; nj=0; nsc=0; npn=0
+  nr=0; nj=0; nsc=0; npn=0; njx=0
   for p in $(pgrep -u web -f -- '--type=renderer'); do
     [ -r "/proc/$p/status" ] || continue
+    l=$(renderer_line "$p")
+    read -r _ _ _ _ j _ sc _ d _ _ _ xa _ <<< "$l"
     nr=$((nr + 1))
-    jf=$(tr '\0' '\n' < "/proc/$p/cmdline" | sed -n 's/^--js-flags=//p' | head -n 1)
-    sc=$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$p/status")
-    d=$(awk '/^NSpid:/ { print NF - 2 }' "/proc/$p/status")
-    nn=$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' "/proc/$p/status")
-    case " ${jf//,/ } " in *" --jitless "*) j=yes; nj=$((nj + 1)) ;; *) j=no ;; esac
+    [ "$j" = yes ] && nj=$((nj + 1))
+    [ "$j" = yes ] && [ "$xa" = 0 ] && njx=$((njx + 1))
     [ "$sc" = 2 ] && nsc=$((nsc + 1))
     [ "${d:-0}" -ge 1 ] 2>/dev/null && npn=$((npn + 1))
-    echo "RENDERER pid $p jitless $j seccomp ${sc:-?} pidns-depth ${d:-?} nnp ${nn:-?} js-flags ${jf:-none}" | cut -c1-200
+    echo "$l" | cut -c1-200
   done
-  echo "RENDERERS $nr jitless $nj seccomp2 $nsc own-pidns $npn"
+  echo "RENDERERS $nr jitless $nj seccomp2 $nsc own-pidns $npn jitless-without-exec $njx"
   else
   echo "-- security level (kiosk profile $P)"
   echo "first start (headless): $(cat "$S/warm" 2>/dev/null || echo none) s, ended by $(cat "$S/warm-end" 2>/dev/null || echo -)"

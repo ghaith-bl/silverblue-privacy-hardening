@@ -309,7 +309,8 @@ class ImageFiles(unittest.TestCase):
             for name in ('browsevm-browser', 'browsevm-browser.env', 'browsevm-start-url'):
                 path = os.path.join(run, name)
                 if os.path.exists(path):
-                    out[name] = open(path, encoding='ascii').read()
+                    with open(path, encoding='ascii') as f:
+                        out[name] = f.read()
             return out
 
     def test_select_report_run_with_probes_opens_one_page(self):
@@ -348,6 +349,119 @@ class ImageFiles(unittest.TestCase):
     def test_report_shows_the_guest_firewall(self):
         # without IPv6 in the kernel the guest's firewalld must still run (zone drop)
         self.assertIn('echo "FIREWALLD $(systemctl is-active firewalld) zone', heredoc('REPORT'))
+
+
+def report_functions():
+    r = heredoc('REPORT')
+    m = re.search(r'^# --- report functions.*?\n(.*?)^# --- end of report functions$', r, re.S | re.M)
+    if not m:
+        raise AssertionError('no report functions')
+    return m.group(1)
+
+
+class ReportFunctions(unittest.TestCase):
+    """the report's list and renderer checks, run on made-up directories"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='bvr')
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def bash(self, code, *args):
+        r = subprocess.run(['bash', '-c', report_functions() + '\n' + code, '_', *args],
+                           capture_output=True, text=True, timeout=30, env=ENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_component_dir_without_version_is_not_installed(self):
+        # Chromium makes the component's directory when it registers it (before the
+        # download): admin 125 saw the lists' directories, but no version yet
+        c = os.path.join(self.tmp, 'iodkpdagapdfkphljnddpjlldadblomo')
+        os.mkdir(c)
+        self.assertEqual(self.bash('list_version "$1"', c), '')
+        os.mkdir(os.path.join(c, '1.0.9'))            # being unpacked: no manifest yet
+        self.assertEqual(self.bash('list_version "$1"', c), '')
+        for v in ('1.0.9', '1.0.12'):
+            os.makedirs(os.path.join(c, v), exist_ok=True)
+            with open(os.path.join(c, v, 'manifest.json'), 'w', encoding='ascii') as f:
+                f.write('{}')
+        self.assertEqual(self.bash('list_version "$1"', c), '1.0.12')
+        self.assertEqual(self.bash('list_version "$1"', os.path.join(self.tmp, 'nothing')), '')
+
+    def proc(self, cmdline, maps=None, seccomp='2', nspid='864\t12\t1'):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(d, 'cmdline'), 'wb') as f:
+            f.write(cmdline)
+        with open(os.path.join(d, 'status'), 'w', encoding='ascii') as f:
+            f.write(f'Name:\tbrave\nNoNewPrivs:\t1\nSeccomp:\t{seccomp}\nNSpid:\t{nspid}\n')
+        if maps is not None:
+            with open(os.path.join(d, 'maps'), 'w', encoding='ascii') as f:
+                f.write(maps)
+        return d
+
+    LIB = '7f10000000-7f10100000 r-xp 00001000 fd:00 1234    /opt/brave.com/brave/brave\n'
+    VDSO = '7ffd0000-7ffd2000 r-xp 00000000 00:00 0    [vdso]\n'
+    HEAP = '1f000000-1f100000 rw-p 00000000 00:00 0\n'
+    JIT = ('3a0000000000-3a0000040000 r-xp 00000000 00:00 0\n'
+           '3a0000040000-3a0000080000 rwxp 00000000 00:00 0    [anon:v8]\n'
+           '3b0000000000-3b0000040000 r-xp 00000000 00:01 77    /memfd:v8-code (deleted)\n'
+           '3c0000000000-3c0000002000 rwxs 00000000 00:01 78    /dev/zero (deleted)\n')
+
+    def line(self, d):
+        return self.bash('renderer_line 864 "$1"', d)
+
+    def test_zygote_child_command_line_is_one_string(self):
+        # base::SetProcessTitleFromCommandLine: one string, switches joined by spaces
+        cl = (b'/opt/brave.com/brave/brave --type=renderer --crashpad-handler-pid=7 '
+              b'--lang=en-US --js-flags=--jitless --num-raster-threads=4 '
+              b'--renderer-client-id=9\x00')
+        l = self.line(self.proc(cl, self.LIB + self.VDSO + self.HEAP))
+        self.assertRegex(l, r'^RENDERER pid 864 jitless yes seccomp 2 pidns-depth 2 nnp 1 '
+                            r'exec-anon 0 cmdline \d+ js-flags --jitless$')
+
+    def test_separate_arguments_too(self):
+        cl = b'\x00'.join([b'/opt/brave.com/brave/brave', b'--type=renderer',
+                           b'--js-flags=--jitless,--wasm-jitless', b'--lang=en-US']) + b'\x00'
+        l = self.line(self.proc(cl, self.HEAP))
+        self.assertIn(' jitless yes ', l)
+        self.assertTrue(l.endswith(' js-flags --jitless,--wasm-jitless'))
+
+    def test_jit_kept(self):
+        for cl in (b'/opt/brave.com/brave/brave --type=renderer --lang=en-US\x00',
+                   b'/opt/brave.com/brave/brave --type=renderer '
+                   b'--js-flags=--disable-optimizing-compilers\x00',
+                   b'/opt/brave.com/brave/brave --type=renderer --js-flags=--no-jitless\x00'):
+            with self.subTest(cl=cl):
+                l = self.line(self.proc(cl, self.LIB + self.JIT))
+                self.assertIn(' jitless no ', l)
+                self.assertIn(' exec-anon 4 ', l)
+
+    def test_maps_not_readable(self):
+        l = self.line(self.proc(b'x --type=renderer --js-flags=--jitless\x00'))
+        self.assertIn(' exec-anon ? ', l)
+        self.assertIn(' jitless yes ', l)
+
+    def test_report_reads_the_line_it_prints(self):
+        r = heredoc('REPORT')
+        rd = [x.strip() for x in r.splitlines() if x.strip().startswith('read -r _ _ _ _ j ')]
+        self.assertEqual(len(rd), 1)
+        cl = b'b --type=renderer --js-flags=--jitless\x00'
+        out = self.bash('l=$(renderer_line 864 "$1"); ' + rd[0] + '; echo "$j $sc $d $xa"',
+                        self.proc(cl, self.HEAP, seccomp='2', nspid='864\t5'))
+        self.assertEqual(out, 'yes 2 1 0')
+
+    def test_report_uses_the_functions(self):
+        r = heredoc('REPORT')
+        # the old checks: per-NUL arguments (missed --js-flags), any directory (= registered)
+        self.assertNotIn("tr '\\0' '\\n' < \"/proc/$p/cmdline\"", r)
+        self.assertNotIn('[ -d "$BD/${e##*:}" ]', r)
+        self.assertIn('l=$(renderer_line "$p")', r)
+        self.assertIn('if [ -n "$(list_version "$BD/${e##*:}")" ]', r)
+        self.assertIn('v=$(list_version "$BD/$c")', r)
+        self.assertIn('for _ in $(seq 48); do', r)
+        # only a report run with probes opens a page: no page, no lists to wait for
+        self.assertIn('if [ "$B" = brave ] && [ -s /run/browsevm-start-url ]; then', r)
+        self.assertIn('component ${v:-none} after ${AT[$n]:--} s', r)
+        self.assertIn('jitless-without-exec $njx', r)
 
 
 class BuildGood(unittest.TestCase):

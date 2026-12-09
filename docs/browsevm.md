@@ -215,8 +215,9 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   `filter_lists/list_catalog.json`)
 - when the lists are there: Brave starts its ad-block service at the first web page
   (brave-core `ad_block_service()` is made on first use, not at startup), then fetches
-  the list catalog, then the lists (default ones included). Every start has a fresh data
-  directory: the first page of a start may load before the lists are in (seconds)
+  the list catalog, then the lists (default ones included), one download after the
+  other. Every start has a fresh data directory: the first pages of a start may load
+  before the lists are in (the report shows when each came: `after <n> s`)
 - Brave in the kiosk: `brave-browser --no-first-run --no-default-browser-check
   --disable-gpu --ozone-platform=x11 --user-data-dir=/home/web/.browsevm/brave` (Wayland
   without Xwayland), throwaway like the rest. Its sandbox: user namespaces (the setuid
@@ -561,14 +562,22 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
 - Brave: its command line, number of policy keys, the JIT / optimizer / telemetry /
   download / restore lines of the policy file, `BRAVE-PROFILE present` (its data
   directory was made); `start page: ...`; `ADBLOCK <list> enabled
-  true|false|missing|always component <version>|none` for the list catalog, the
-  resources, the default list and each extra list (the report waits up to 120 s for the
-  components); `RENDERER pid <n> jitless yes|no seccomp <n> pidns-depth <n> nnp <n>
-  js-flags <...>` per renderer (the processes that run pages: V8 without JIT, seccomp-bpf
-  filter = 2, own pid namespace = depth >= 1) and `RENDERERS <n> jitless <n> seccomp2 <n>
-  own-pidns <n>`. Chromium keeps JIT for brave:// and chrome-untrusted:// pages
-  (`IsJitDisabledForSite`: web schemes only): the new tab page's renderers show
-  `jitless no`, a web site's renderer `jitless yes`
+  true|false|missing|always component <version>|none after <n>|- s` for the list
+  catalog, the resources, the default list and each extra list (an installed version =
+  a version directory with its manifest.json: Chromium makes the component's directory
+  already when it registers it; a report run with probes waits up to 240 s for them,
+  one without opens no page and waits for none; `after` = seconds after Brave's start,
+  at most 5 s late); `RENDERER pid <n> jitless yes|no seccomp <n>
+  pidns-depth <n> nnp <n> exec-anon <n>|? cmdline <bytes> js-flags <...>` per renderer
+  (the processes that run pages: V8 without JIT, seccomp-bpf filter = 2, own pid
+  namespace = depth >= 1; exec-anon = executable memory without a file behind it, JIT
+  code: 0 with `--jitless`, V8 then allocates none) and `RENDERERS <n> jitless <n>
+  seccomp2 <n> own-pidns <n> jitless-without-exec <n>`. A renderer's command line is one
+  string (Chromium's zygote sets it as the process title, switches joined by spaces), so
+  the report looks for `--js-flags` in the joined text (admin 124 / 125 split it at NUL
+  bytes and never found it). Chromium keeps JIT for brave:// and chrome-untrusted://
+  pages (`IsJitDisabledForSite`: web schemes only) and starts a spare renderer before it
+  knows the site (no flags): a web site's renderer shows `jitless yes`
 - a report run with probes opens one web page in Brave, `https://am.i.mullvad.net/`
   (Mullvad's own check page, as the probes; written by browsevm-select to
   `/run/browsevm-start-url` when the OEM strings hold `browsevm-probe`): it starts
