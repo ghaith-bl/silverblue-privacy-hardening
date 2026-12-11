@@ -3,7 +3,7 @@
 Status: step 1 (network) in `harden-workstation.sh browsevm`; step 2 (base image) in
 `browsevm/browsevm.sh build`; step 3 (domain, unit, polkit rule, launcher) in
 `browsevm/browsevm.sh install`; step 4 (checks) in `browsevm/browsevm.sh report` and the
-list below; updates in `browsevm/browsevm.sh update` + a daily timer. README,
+list below; updates in `browsevm/browsevm.sh update` + a timer (boot, every 6 h). README,
 deviations, rollback, verification rows: done (2026-11-17). Viewer relay + sandbox:
 beta (2026-11-18).
 
@@ -33,8 +33,9 @@ beta (2026-11-18).
   written to the disk itself (tmpfs; its pages may go to swap, below). The base is
   read-only for the VM (SELinux label, below)
 - updates: a new base built from the kept ISO (`update`, about 10 min, both browsers and
-  Fedora at their newest): `browsevm-update.timer` checks daily, rebuilds when the base
-  is 7 days old or a repository has a newer browser (below)
+  Fedora at their newest): `browsevm-update.timer` checks 10 min after every boot and
+  every 6 h, rebuilds when the base is 7 days old or a repository has a newer browser
+  (below)
 - 4 GiB RAM, 2 vCPU, base disk ~12 GiB
 - removed: spice-vdagent / spicevmc channel (clipboard), virtiofs / 9p, USB redirection,
   smartcard, GL. Sound: ich9 + SPICE audio (the host has no capture nodes: `mic` section)
@@ -99,7 +100,9 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   rename (same directory) only after a good build (build by hand: the base before ->
   `.old`). Power off, shutdown, a kill or a lost network mid-build: the base stays as it
   was; the next build (under the lock, so nothing else builds) removes the build domain
-  and the new image that were left. A failed daily run = a failed
+  and the new image that were left. A second build / update while one runs does nothing
+  (the update holds the build lock from the moment a build is due: before 2026-12-11 a
+  timer run during a build removed that build's new image). A failed run = a failed
   `browsevm-update.service`: sectop's posture row failed-units, `journalctl -u
   browsevm-update.service`
 - network `browse` during the install (started and stopped again if it was off):
@@ -657,7 +660,7 @@ sudo browsevm/browsevm.sh update                 # now; the base untouched if it
 sudo browsevm/browsevm.sh update --if-older 7    # only when the base is 7 days old
 sudo browsevm/browsevm.sh update --if-older 7 --if-newer   # ... or a browser is newer
 sudo browsevm/browsevm.sh newest                 # repositories' newest vs the base
-journalctl -u browsevm-update.service            # what the daily runs did
+journalctl -u browsevm-update.service            # what the last runs did
 cat /var/lib/browsevm/base.info                  # date + browser versions of the base
 ```
 - nothing in the VM updates itself (every start is the base again): a new base is the
@@ -672,29 +675,34 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   still signed (a downgrade / freeze attack) would otherwise put a browser with known
   holes back. Compared as rpm compares versions (`rpmvercmp`, `~` / `^`), without the
   epoch (`rpm -q` in `base.info` has none; neither repository sets one)
-- how fast a fixed browser reaches the VM: at the next daily run (up to a day + the
-  timer's 2 h random delay), and never while the VM runs: a window left open keeps the
-  old browser (`update` skips a VM in use). Close the VM when done
+- how fast a fixed browser reaches the VM: at the next check (10 min after a boot,
+  else within 6 h + up to 5 min random delay), never while the VM runs (`update` skips
+  a VM in use and leaves `/run/browsevm-update-pending`; `browsevm@.service`
+  `ExecStopPost` starts the update when the window closes, so the new base may be
+  building then and the next start waits for it). Close the VM when done
 - `--if-older N`: the age from `base.info` (`built <epoch>`), else the file's mtime;
-  younger = exit 0. VM in use = exit 0 (the next day tries again)
+  younger = exit 0. Another build / update running = exit 0. VM in use = exit 0 and
+  `/run/browsevm-update-pending` (again when the VM's window closes)
 - `--if-newer` (with `--if-older`): a base younger than N days is still rebuilt when a
   repository has a newer browser. `browsevm-version.py newest` reads, for each browser,
   what dnf reads: the repo file (the kickstart's URL), `repodata/repomd.xml`, the primary
   list (its sha256 from `repomd.xml` checked; gzip, xz, bz2 or zstd: Mullvad's is zstd,
   read with Python 3.14's `compression.zstd`); https only, redirects too; size limits
-  (64 MiB download, 512 MiB unpacked). About 1-3 MB a day through the tunnel. It runs as
+  (64 MiB download, 512 MiB unpacked). About 1-3 MB per check through the tunnel. It runs as
   nobody (`setpriv`: no capabilities, no new privileges, no groups, empty environment;
   the program on stdin, so no file access). The answer only decides when to build: a
   wrong "newer" costs one build, a wrong "same" waits for the 7 days; signatures are
   checked by dnf inside the build as before. A failed check (network, metadata) warns,
-  nothing else. The browsers' updates reach the VM within a day instead of a week
-- `browsevm-update.timer`: `OnCalendar=daily`, `RandomizedDelaySec=2h`, `Persistent=true`,
-  `OnBootSec=15min` -> `browsevm-update.service` (oneshot, `Nice=10`, idle I/O,
+  nothing else. The browsers' updates reach the VM within hours instead of a week
+- `browsevm-update.timer`: `OnBootSec=10min`, `OnUnitActiveSec=6h` (time asleep does not
+  count), `OnCalendar=*-*-* 00/6:00:00` (a slot passed while asleep runs at the wake),
+  `RandomizedDelaySec=5min`: a laptop on for a few hours at a time is checked at each
+  start -> `browsevm-update.service` (oneshot, `Nice=10`, idle I/O,
   `TimeoutStartSec=3h`) runs `/usr/local/lib/browsevm/browsevm.sh update --if-older 7
   --if-newer`: the root-owned copy that `install` puts there (with the kickstart and
   `browsevm-version.py`), never the repo in a home. Enabled by `install`; off: `sudo systemctl disable --now browsevm-update.timer`
 - Mullvad settings are not touched: the build runs with DAITA / multihop on (slower; under
-  `BROWSEVM_MIN_KBPS` it stops before anything is replaced and the next day tries again)
+  `BROWSEVM_MIN_KBPS` it stops before anything is replaced and the next check tries again)
 - a new Fedora release: put its netinst ISO into `/var/lib/libvirt/images`, set
   `BROWSEVM_FEDORA` (or the default in `browsevm.sh`), install again
 

@@ -179,7 +179,7 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   - kiosk (cage + browser) as the confined SELinux user `user_u` (user_t), not the
     unit's domain; `NoNewPrivileges` on top
   - base image updated by itself: rebuilt from the kept ISO when 7 days old or when a
-    repository has a newer browser (`browsevm-update.timer`, daily), not by hand; a
+    repository has a newer browser (`browsevm-update.timer`, boot + every 6 h), not by hand; a
     build with a browser older than before is not taken. Nothing in the VM updates itself (every start
     is the base again); a new base = newest Fedora packages and both browsers
   On the host, the window (beta, 2026-11-18): remote-viewer only through an own Wayland

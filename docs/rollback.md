@@ -98,7 +98,7 @@ sudo systemctl disable --now rpm-ostreed-automatic.timer   # autoupdate: OS upda
 sudo sed -i 's/^AutomaticUpdatePolicy=.*/AutomaticUpdatePolicy=none/' /etc/rpm-ostreed.conf && sudo rpm-ostree reload
 sudo rpm-ostree cleanup -p                       # drop a staged (not yet booted) update
 sudo systemctl disable --now flatpak-update-system.timer && sudo systemctl --global disable flatpak-update-user.timer
-sudo systemctl disable --now browsevm-update.timer   # browsevm: no daily base rebuild
+sudo systemctl disable --now browsevm-update.timer   # browsevm: no automatic base rebuild
 BROWSEVM_RELAY=0 BROWSEVM_SANDBOX=0 browsevm brave   # browsevm viewer, beta layers off for one start
 git revert <viewer commit> && sudo DAILY_USER=<daily> browsevm/browsevm.sh install   # ... for good (VM off)
 sudo setsebool -P virt_use_usb on virt_use_nfs on   # svirt: Fedora's defaults
