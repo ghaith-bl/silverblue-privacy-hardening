@@ -77,6 +77,10 @@ EARLY_PCI_DMA_OFF="yes"      # kargs section: "yes" = efi=disable_early_pci_dma 
                              # PCI device may start DMA between the firmware and the IOMMU being
                              # up; some machines do not boot with it (rollback: previous entry
                              # in GRUB); "no" = add none
+IA32_EMULATION="off"         # kargs section: "off" = ia32_emulation=off: no 32-bit programs or
+                             # 32-bit system calls (Steam needs them: sudo tools/ia32.sh on,
+                             # reboot; off again: tools/ia32.sh off or this section); "on" = add
+                             # none
 PTRACE_SCOPE=3               # sysctl section: 2 = only root may trace (gdb / strace need sudo);
                              # 3 = nobody, root included, one-way until reboot
 MULLVAD_SOCKET_GROUP="mullvad"  # mullvad section: only this group may use the Mullvad CLI / GUI
@@ -2404,6 +2408,11 @@ EOF
 #   from a device before the kernel's IOMMU is up). Check after boot: kernel log
 #   "DMAR: IOMMU enabled" / "AMD-Vi: ... Interrupt remapping enabled", "IRQ remapping",
 #   every /sys/kernel/iommu_groups/*/type = DMA (docs/verification.md).
+#   ia32_emulation=off (2026-12-11, Linux 6.7+ boot parameter, kernel-parameters.txt): no
+#   32-bit programs and no 32-bit system call entry (int 0x80, sysenter) for any process:
+#   the compat code an exploit could reach is gone (a sandboxed browser too). Only Steam
+#   needs 32-bit here: tools/ia32.sh on / off (a reboot each). Check: a 32-bit program
+#   gets "Exec format error" (tools/ia32.sh status runs a 96-byte one).
 CPUINFO=/proc/cpuinfo
 EFI_DIR=/sys/firmware/efi
 
@@ -2438,6 +2447,11 @@ sec_kargs() {
          else log "not an EFI boot: efi=disable_early_pci_dma not added"; fi ;;
     no) ;;
     *) die "EARLY_PCI_DMA_OFF must be yes or no" ;;
+  esac
+  case $IA32_EMULATION in
+    off) karg_list+=(ia32_emulation=off) ;;
+    on) ;;
+    *) die "IA32_EMULATION must be off or on" ;;
   esac
   if (( ${#karg_list[@]} == 0 )); then log "no kernel args wanted: nothing to add"; return; fi
   add_karg "${karg_list[@]}"
