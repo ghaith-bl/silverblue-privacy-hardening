@@ -1,9 +1,10 @@
 # browsevm-update.service - rebuild the browsevm base image when it is a week old, or
-# sooner when a repository has a newer browser (docs/browsevm.md). Started daily by
-# browsevm-update.timer; installed and the timer enabled by "browsevm.sh install". Runs
-# the root-owned copy in /usr/local/lib/browsevm.
-# Nothing to do (base younger than BROWSEVM_MAX_AGE_DAYS and no newer browser, the VM in
-# use): exits at once, the next day tries again. The version check reads each
+# sooner when a repository has a newer browser (docs/browsevm.md). Started by
+# browsevm-update.timer (10 min after boot, every 6 h) and, after a run that found the
+# VM open, by browsevm@.service when the VM's window closes; installed and the timer
+# enabled by "browsevm.sh install". Runs the root-owned copy in /usr/local/lib/browsevm.
+# Nothing to do (base younger than BROWSEVM_MAX_AGE_DAYS and no newer browser, another
+# build / update running, the VM in use): exits at once. The version check reads each
 # repository's metadata (https, through the tunnel) as nobody; a failed check only warns.
 # A failed build, or one with a browser older than before, keeps the old base.
 #   journalctl -u browsevm-update.service      what the last runs did

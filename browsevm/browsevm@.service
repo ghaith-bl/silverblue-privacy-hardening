@@ -4,6 +4,9 @@
 # Installed by "browsevm.sh install" to /etc/systemd/system. Never enabled: started on
 # demand by the daily user (polkit rule 60-browsevm.rules) through /usr/local/bin/browsevm.
 # That user gets these units only, no libvirt access.
+# ExecStopPost: an update that found this VM open left /run/browsevm-update-pending; when
+# the VM stops, the update runs now instead of at the next timer run ("-": its result
+# never fails the stop; --no-block: the stop does not wait for a build).
 
 [Unit]
 Description=browsevm: throwaway browsing VM (%i)
@@ -14,5 +17,6 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/browsevm-ctl start %i
 ExecStop=/usr/local/sbin/browsevm-ctl stop
+ExecStopPost=-/bin/sh -c 'test ! -e /run/browsevm-update-pending || systemctl start --no-block browsevm-update.service'
 TimeoutStartSec=60
 TimeoutStopSec=60

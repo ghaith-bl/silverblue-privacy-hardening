@@ -330,7 +330,11 @@ class AtomicBaseTest(unittest.TestCase):
             r = subprocess.run(["bash", "-c", script, "x", keep], capture_output=True,
                                text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
-            return {n: open(f"{d}/{n}").read() for n in os.listdir(d)}
+            out = {}
+            for n in os.listdir(d):
+                with open(f"{d}/{n}") as fh:
+                    out[n] = fh.read()
+            return out
         self.assertEqual(run("1", "old", "fresh"), {"base": "fresh", "base.old": "old"})
         os.unlink(f"{d}/base.old")
         self.assertEqual(run("0", None, "fresh2"), {"base": "fresh2"})
@@ -338,3 +342,106 @@ class AtomicBaseTest(unittest.TestCase):
             f.write("stale")
         self.assertEqual(run("0", None, "fresh3"), {"base": "fresh3"})       # stale .old gone
         self.assertEqual(os.stat(f"{d}/base").st_mode & 0o777, 0o600)
+
+
+class UpdateLockTest(unittest.TestCase):
+    """browsevm.sh update holds the build lock from the moment a build is due to its end.
+    Admin 127: the timer's update ran while an update's build ran, removed the build's
+    log pointer and, when its own build could not get the lock, the running build's new
+    image."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "browsevm", "browsevm.sh")) as f:
+            self.sh = f.read()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d)
+
+    def func(self, name):
+        start = self.sh.index(f"\n{name}() ") + 1
+        return self.sh[start:self.sh.index("\n}\n", start) + 3]
+
+    def test_lock_before_any_change(self):
+        update = self.func("cmd_update")
+        lock = update.index("flock -n 8")
+        for later in ("BUILD_LOCKED=1", "if vm_active; then", "rm -f /run/browsevm-last-build",
+                      "cmd_build --force --keep-new", 'rm -f "$NEW"', "swap_in 0"):
+            self.assertLess(lock, update.index(later), later)
+        # the age / version checks (network) run before it: a VM start is not held up
+        self.assertLess(update.index("newer_out"), lock)
+        build = self.func("cmd_build")
+        self.assertIn('if [[ ${BUILD_LOCKED:-0} != 1 ]]; then\n'
+                      '    exec 8>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"\n'
+                      '    flock -n 8 || die "another build / update runs"\n  fi\n', build)
+        # a build whose new image vanished stops before it could be taken
+        self.assertLess(build.index('[[ -f $NEW ]] || die "the new image $NEW is gone'),
+                        build.index('chown root:root "$NEW"'))
+
+    def run_update(self, hold_lock, vm):
+        d = self.d
+        update = self.func("cmd_update").replace('[[ $EUID -eq 0 ]] || die "run with sudo"\n', "")
+        update = update.replace("/run/browsevm-last-build", f"{d}/last-build")
+        self.assertNotIn("/run/", update)
+        with open(f"{d}/new", "w") as f:
+            f.write("a running build's new image")
+        with open(f"{d}/last-build", "w") as f:
+            f.write(f"{d}/serial.log")
+        script = (
+            'ok() { echo "OK $*"; }\nwarn() { echo "WARN $*"; }\ndie() { echo "DIE $*"; exit 1; }\n'
+            f'vm_active() {{ {"true" if vm else "false"}; }}\n'
+            'build_good() { false; }\nnewer_out() { false; }\n'
+            'cmd_build() { if flock -n "$BUILD_LOCK" true; then l=free; else l=held; fi\n'
+            '  echo "locked=${BUILD_LOCKED:-0} other=$l" > "$D/called"; return 1; }\n'
+            + update +
+            f'D={d}\nBASE={d}/base\nINFO={d}/info\nNEW={d}/new\nIMGDIR={d}\nFEDORA=45\n'
+            f'BUILD_LOCK={d}/lock\nPENDING={d}/pending\n'
+            'if [ "$1" = 1 ]; then flock "$BUILD_LOCK" sleep 20 & h=$!; sleep 0.5; fi\n'
+            'cmd_update; rc=$?\n[ -n "$h" ] && kill "$h"\nexit "$rc"\n')
+        r = subprocess.run(["bash", "-c", script, "x", "1" if hold_lock else "0"],
+                           capture_output=True, text=True, timeout=60)
+        return r, {n: os.path.exists(f"{d}/{n}") for n in ("new", "last-build", "pending", "called")}
+
+    def test_second_update_while_a_build_runs(self):
+        r, f = self.run_update(hold_lock=True, vm=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK another build / update runs: nothing to do now", r.stdout)
+        self.assertEqual(f, {"new": True, "last-build": True, "pending": False, "called": False})
+
+    def test_vm_open(self):
+        r, f = self.run_update(hold_lock=False, vm=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARN the VM is in use: no rebuild now (again when its window closes)", r.stdout)
+        self.assertEqual(f, {"new": True, "last-build": True, "pending": True, "called": False})
+
+    def test_build_runs_under_the_update_lock(self):
+        with open(f"{self.d}/pending", "w") as f:
+            f.write("")
+        r, f = self.run_update(hold_lock=False, vm=False)
+        self.assertNotEqual(r.returncode, 0)                    # the stub build is not good
+        self.assertIn("DIE update failed", r.stdout)
+        with open(f"{self.d}/called") as fh:
+            self.assertEqual(fh.read().strip(), "locked=1 other=held")
+        self.assertFalse(f["pending"])
+        self.assertFalse(f["new"])                              # its own failed image: gone
+
+
+class UpdateTimerTest(unittest.TestCase):
+    """checks at every boot and every 6 h; a run that found the VM open again when it
+    closes"""
+
+    def read(self, name):
+        with open(os.path.join(ROOT, "browsevm", name)) as f:
+            return f.read()
+
+    def test_timer(self):
+        t = self.read("browsevm-update.timer")
+        timer = t[t.index("[Timer]"):t.index("[Install]")]
+        self.assertEqual([l for l in timer.splitlines()[1:] if l.strip()],
+                         ["OnBootSec=10min", "OnUnitActiveSec=6h", "OnCalendar=*-*-* 00/6:00:00",
+                          "RandomizedDelaySec=5min", "AccuracySec=1min"])
+
+    def test_after_the_vm_closes(self):
+        u = self.read("browsevm@.service")
+        self.assertIn("ExecStopPost=-/bin/sh -c 'test ! -e /run/browsevm-update-pending || "
+                      "systemctl start --no-block browsevm-update.service'\n", u)
+        with open(os.path.join(ROOT, "browsevm", "browsevm.sh")) as f:
+            self.assertIn("\nPENDING=/run/browsevm-update-pending ", f.read())

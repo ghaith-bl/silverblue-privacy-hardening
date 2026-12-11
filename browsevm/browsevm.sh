@@ -36,8 +36,10 @@
 # --if-older N: nothing to do while the base is younger than N days, unless --if-newer
 # and a repository has a newer browser than the base (browsevm-version.py newest, two
 # small https reads of each repository's metadata through the tunnel; a failed check
-# only warns). VM running: nothing to do (next run). Run daily by browsevm-update.timer
-# with --if-older 7 --if-newer.
+# only warns). Once a build is due, the update holds the build lock to its end: another
+# update or build running = nothing to do now. VM running: nothing to do, $PENDING set:
+# browsevm@.service starts the update again when the VM's window closes. Run by
+# browsevm-update.timer (10 min after boot, every 6 h) with --if-older 7 --if-newer.
 # newest: that check alone, printed (0 = same, 1 = newer, 2 = check failed).
 # browsevm-version.py runs as nobody (setpriv, no capabilities, no new privileges), read
 # from stdin: it needs no file access, it only reads the network.
@@ -83,7 +85,8 @@ LOGDIR=/var/log/libvirt/qemu     # virtlogd writes here (virt_log_t); QEMU never
 MIN_KBPS="${BROWSEVM_MIN_KBPS:-200}"
 MULLVAD_REPO=https://repository.mullvad.net/rpm/stable/mullvad.repo   # same URL in browsevm.ks
 BRAVE_REPO=https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo   # same URL in browsevm.ks
-BUILD_LOCK=/run/browsevm-build.lock   # held by build; browsevm-ctl / the launcher wait for it
+BUILD_LOCK=/run/browsevm-build.lock   # held by build / update; browsevm-ctl / the launcher wait for it
+PENDING=/run/browsevm-update-pending  # an update was due while the VM ran (browsevm@.service: ExecStopPost)
 LIB=/usr/local/lib/browsevm           # root-owned: copy run by browsevm-update.service, viewer relay
 CTL=/usr/local/sbin/browsevm-ctl      # installed copy of browsevm-ctl.sh (start / stop)
 INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good build
@@ -129,8 +132,12 @@ cmd_build() {
     [[ $label =~ ^[A-Za-z0-9._-]{1,32}$ ]] || die "--iso: no usable volume label in $iso ('$label')"
   fi
   if [[ -e $BASE ]] && ((!force)); then die "$BASE exists (--force rebuilds, the old one -> $BASE.old)"; fi
-  exec 8>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"
-  flock -n 8 || die "another build / update runs"
+  # an update took the lock already (BUILD_LOCKED: this build runs in its subshell, fd 8
+  # is that lock; opening the file again would be a second lock against the first)
+  if [[ ${BUILD_LOCKED:-0} != 1 ]]; then
+    exec 8>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"
+    flock -n 8 || die "another build / update runs"
+  fi
   # we hold the lock, so no build runs: a build domain or a new image still there is what
   # an interrupted build left (power off, shutdown, kill). $BASE was never touched by it
   if "${V[@]}" dominfo "$BUILD" >/dev/null 2>&1; then
@@ -242,6 +249,7 @@ cmd_build() {
   [[ $state == "shut off" ]] || warn "domain state after install: $state"
   "${V[@]}" undefine "$BUILD" >/dev/null && ok "build domain removed (disk kept)"
   ((started_net)) && "${V[@]}" net-destroy "$NET" >/dev/null && ok "network $NET stopped again"
+  [[ -f $NEW ]] || die "the new image $NEW is gone (removed during the build): $BASE not touched"
   chown root:root "$NEW"
   chmod 0600 "$NEW"
 
@@ -365,15 +373,27 @@ cmd_update() {
       if (( newer )) && newer_out; then
         ok "base image is $age days old, a repository has a newer browser: rebuild"
       else
+        rm -f "$PENDING"
         ok "base image is $age days old (rebuilt at $older): nothing to do"; return 0
       fi
     else
       ok "base image is $age days old: rebuild"
     fi
   fi
-  if vm_active; then
-    warn "the VM is in use: no rebuild now (next run)"; return 0
+  # from here on the update changes files: it holds the build lock to its end, the build
+  # in the subshell below keeps that lock (BUILD_LOCKED). Without it a second update (the
+  # timer while a build ran) removed the running build's log pointer and then, failing,
+  # its new image (admin 127)
+  exec 8>> "$BUILD_LOCK" || die "cannot open $BUILD_LOCK"
+  if ! flock -n 8; then
+    ok "another build / update runs: nothing to do now"; return 0
   fi
+  BUILD_LOCKED=1
+  if vm_active; then
+    : > "$PENDING"
+    warn "the VM is in use: no rebuild now (again when its window closes)"; return 0
+  fi
+  rm -f "$PENDING"
   if [[ -z $iso ]]; then
     iso=$(ls -t "$IMGDIR"/Fedora-Everything-netinst-x86_64-"$FEDORA"-*.iso 2>/dev/null | head -n 1 || true)
   fi
@@ -530,7 +550,7 @@ cmd_install() {
   put 0644 "$HERE/browsevm-update.timer" /etc/systemd/system/browsevm-update.timer
   systemctl daemon-reload
   if systemctl enable --now browsevm-update.timer >/dev/null 2>&1; then
-    ok "browsevm-update.timer enabled: daily check, rebuild when the base is 7 days old or a browser is newer"
+    ok "browsevm-update.timer enabled: a check 10 min after boot and every 6 h, rebuild when the base is 7 days old or a browser is newer"
   else
     warn "could not enable browsevm-update.timer"
   fi

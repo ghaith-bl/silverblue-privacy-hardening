@@ -1,15 +1,20 @@
-# browsevm-update.timer - once a day: browsevm-update.service rebuilds the base image
-# when it is BROWSEVM_MAX_AGE_DAYS old or a browser is newer (docs/browsevm.md). Persistent: a day missed while
-# the laptop was off runs at the next start (after 15 min).
+# browsevm-update.timer - browsevm-update.service checks whether the base image needs a
+# rebuild (BROWSEVM_MAX_AGE_DAYS old or a browser is newer, docs/browsevm.md): 10 min
+# after every boot, every 6 h of running (time asleep does not count), and at
+# 00/06/12/18 h (a slot passed while asleep runs at the wake). A laptop on for a few hours
+# at a time is checked at each start. A run that finds the VM open is repeated when its
+# window closes (browsevm@.service ExecStopPost). Two runs at once: the second does
+# nothing (build lock).
 
 [Unit]
-Description=browsevm: daily check whether the base image needs a rebuild
+Description=browsevm: check whether the base image needs a rebuild (boot, every 6 h)
 
 [Timer]
-OnCalendar=daily
-RandomizedDelaySec=2h
-Persistent=true
-OnBootSec=15min
+OnBootSec=10min
+OnUnitActiveSec=6h
+OnCalendar=*-*-* 00/6:00:00
+RandomizedDelaySec=5min
+AccuracySec=1min
 
 [Install]
 WantedBy=timers.target
