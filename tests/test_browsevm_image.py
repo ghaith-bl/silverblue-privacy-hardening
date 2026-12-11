@@ -277,7 +277,10 @@ class ImageFiles(unittest.TestCase):
             r = subprocess.run(['bash', script], capture_output=True, text=True, timeout=30,
                                env=dict(ENV, PATH=os.path.join(d, 'bin') + ':/usr/bin:/bin',
                                         BROWSEVM_TTY_TYPE=tt, CALLS=calls))
-            got = open(calls, encoding='ascii').read() if os.path.exists(calls) else ''
+            got = ''
+            if os.path.exists(calls):
+                with open(calls, encoding='ascii') as f:
+                    got = f.read()
             return r, got
 
     def test_crashloop_powers_off_without_serial_port(self):
@@ -460,8 +463,148 @@ class ReportFunctions(unittest.TestCase):
         self.assertIn('for _ in $(seq 48); do', r)
         # only a report run with probes opens a page: no page, no lists to wait for
         self.assertIn('if [ "$B" = brave ] && [ -s /run/browsevm-start-url ]; then', r)
-        self.assertIn('component ${v:-none} after ${AT[$n]:--} s', r)
+        self.assertIn('component ${v:-none} after ${AT[$n]:--} s baked ${bv:--}', r)
         self.assertIn('jitless-without-exec $njx', r)
+        # the lists baked into the image: how many, and when the report first looked
+        self.assertIn('MK=/usr/local/share/browsevm/brave-lists-baked', r)
+        self.assertIn('echo "ADBLOCK-BAKED ${nb:-0} lists in the image, built ', r)
+        self.assertIn('''echo "ADBLOCK-FIRST-CHECK ${T1:--} s after Brave's start"''', r)
+        self.assertIn('if [ -n "$(list_version "$BD/${e##*:}")" ]; then AT[$n]=$now;', r)
+
+
+FAKE_BRAVE = r'''#!/bin/bash
+# a made-up Brave for bake_lists: registers components (directory first), then
+# installs FAKE_IDS one after the other; the catalog names the lists of its catalog
+for a; do case $a in --user-data-dir=*) d=${a#*=} ;; esac; done
+trap 'exit 0' TERM
+echo "fake brave: $*" >&2
+for e in $FAKE_ALL; do mkdir -p "$d/$e"; done
+sleep 0.3
+[ -n "$FAKE_EXIT" ] && { echo "fake brave: gave up" >&2; exit 3; }
+for e in $FAKE_IDS; do
+  mkdir -p "$d/$e/1.0.1"
+  echo '{"version": "1.0.1"}' > "$d/$e/1.0.1/manifest.json"
+  echo "list $e" > "$d/$e/1.0.1/list.txt"
+  if [ "$e" = gkboaolpopklhgplhaaiboijnklogmbc ]; then
+    printf '[{"uuid": "x", "list_text_component": {"component_id": "%s"}},\n' iodkpdagapdfkphljnddpjlldadblomo > "$d/$e/1.0.1/list_catalog.json"
+    printf '{"list_text_component": {"component_id":"%s"}}, {"list_text_component": {"component_id": "%s"}}]\n' \
+      kihnoaefogbkmblfimmibknnmkllbhlf cdbbhgbmjhfnhnmgeddbliobbofkgdhe >> "$d/$e/1.0.1/list_catalog.json"
+  fi
+  sleep 0.1
+done
+# a newer default list, and a version still being unpacked (no manifest yet)
+if [ -d "$d/iodkpdagapdfkphljnddpjlldadblomo/1.0.1" ]; then
+  mkdir -p "$d/iodkpdagapdfkphljnddpjlldadblomo/1.0.12" "$d/iodkpdagapdfkphljnddpjlldadblomo/1.0.30"
+  echo '{}' > "$d/iodkpdagapdfkphljnddpjlldadblomo/1.0.12/manifest.json"
+fi
+mkdir -p "$d/Default" && echo history > "$d/Default/History"
+while :; do sleep 0.2; done
+'''
+
+
+class BakeLists(unittest.TestCase):
+    """bake_lists of the kickstart, with a made-up Brave"""
+
+    REQ = re.search(r'BAKE_REQ="([^"]*)"', POST).group(1).split()
+    REQ_IDS = [e.split(':')[1] for e in REQ]
+    PRIVACY = 'kihnoaefogbkmblfimmibknnmkllbhlf'     # in the catalog, a default list
+    COOKIE = 'cdbbhgbmjhfnhnmgeddbliobbofkgdhe'      # in the catalog, never installed
+    OTHER = 'afalakplffnnnlkncjhbmahjfjhmlkal'       # a component outside the catalog
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='bvb')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.brave = os.path.join(self.tmp, 'brave')
+        with open(self.brave, 'w', encoding='ascii') as f:
+            f.write(FAKE_BRAVE)
+        os.chmod(self.brave, 0o755)
+        self.bd = os.path.join(self.tmp, 'data')
+        os.mkdir(self.bd)
+        with open(os.path.join(self.bd, 'Local State'), 'w', encoding='ascii') as f:
+            f.write('{"brave": {}}')
+        self.mk = os.path.join(self.tmp, 'baked')
+
+    def bake(self, ids, max_s=20, fake_exit=''):
+        funcs = ''.join(re.search(r'^%s\(\) \{\n.*?\n\}\n' % n, POST, re.S | re.M).group(0)
+                        for n in ('comp_version', 'comp_count', 'bake_lists'))
+        req = re.search(r'^BAKE_REQ="[^"]*"\n', POST, re.M).group(0)
+        code = ('say() { echo "BROWSEVM: $*"; }\n'
+                'setpriv() { while [ "${1#--}" != "$1" ]; do shift; done; exec "$@"; }\n'
+                + req + funcs + 'bake_lists "$1/warm" "$1/data" "$1/baked"\n')
+        with __import__('socket').socket() as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        everything = ' '.join(self.REQ_IDS + [self.PRIVACY, self.COOKIE, self.OTHER])
+        env = dict(ENV, BAKE_BRAVE=self.brave, BAKE_MAX=str(max_s), BAKE_STEP='1',
+                   BAKE_PORT=str(port), BAKE_USER='browsevm-no-such-user', BAKE_TTY='/dev/null',
+                   FAKE_ALL=everything, FAKE_IDS=' '.join(ids), FAKE_EXIT=fake_exit)
+        r = subprocess.run(['bash', '-c', code, 'test', self.tmp], capture_output=True,
+                           text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def baked(self):
+        with open(self.mk, encoding='ascii') as f:
+            lines = f.read().splitlines()
+        self.assertRegex(lines[0], r'^built \d{4}-\d\d-\d\d$')
+        return dict(l.split() for l in lines[1:])
+
+    def test_all_lists_in(self):
+        out = self.bake(self.REQ_IDS + [self.PRIVACY, self.OTHER])
+        self.assertRegex(out, r'BROWSEVM: brave lists baked: 9 components, checked ones 8 of 8 \(\d+ s\)\n')
+        b = self.baked()
+        # the 8 checked lists + the catalog's privacy list; not the component outside the
+        # catalog, not the catalog's list that never came
+        self.assertEqual(set(b), set(self.REQ_IDS + [self.PRIVACY]))
+        # the newest version with a manifest only
+        self.assertEqual(b['iodkpdagapdfkphljnddpjlldadblomo'], '1.0.12')
+        self.assertEqual(sorted(os.listdir(os.path.join(self.bd, 'iodkpdagapdfkphljnddpjlldadblomo'))), ['1.0.12'])
+        for i in self.REQ_IDS:
+            self.assertTrue(os.path.exists(os.path.join(self.bd, i, b[i], 'manifest.json')))
+        self.assertFalse(os.path.exists(os.path.join(self.bd, self.OTHER)))
+        self.assertFalse(os.path.exists(os.path.join(self.bd, 'Default')))
+        # the warm run, its page and its log are gone; the Brave of the run is stopped
+        for x in ('warm', 'warm.site', 'warm.log'):
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, x)), x)
+        self.assertNotIn('bake log', out)
+        p = subprocess.run(['pgrep', '-f', self.brave], capture_output=True, env=ENV)
+        self.assertNotEqual(p.returncode, 0, 'fake brave still running')
+
+    def test_a_list_missing(self):
+        ids = [i for i in self.REQ_IDS if i != 'iodkpdagapdfkphljnddpjlldadblomo']
+        out = self.bake(ids, max_s=4)
+        self.assertIn('BROWSEVM: brave lists baked: 7 components, checked ones 7 of 8 (missing: default) (4 s)', out)
+        self.assertIn('BROWSEVM: brave bake log: ', out)
+        self.assertEqual(len(self.baked()), 7)
+
+    def test_brave_ends_by_itself(self):
+        out = self.bake(self.REQ_IDS, fake_exit='1')
+        self.assertRegex(out, r'checked ones 0 of 8 \(missing: catalog resources default annoyances '
+                              r'tracking-urls arabic social newsletter\), Brave ended by itself \(\d+ s\)')
+        self.assertIn('BROWSEVM: brave bake log: fake brave: gave up', out)
+        self.assertEqual(self.baked(), {})
+
+    def test_bake_in_the_kickstart(self):
+        # the lists the bake waits for = the lists the report checks
+        ab = re.search(r'^AB="([^"]*)"', heredoc('REPORT'), re.M).group(1).split()
+        self.assertEqual([tuple(e.split(':')) for e in self.REQ],
+                         [(e.split(':')[0], e.split(':')[2]) for e in ab])
+        # --no-sandbox only in the bake (chroot: no user namespaces), never in the kiosk
+        self.assertEqual(KSTEXT.count('--no-sandbox'), 2)       # the comment + the bake
+        self.assertNotIn('--no-sandbox', heredoc('KIOSK'))
+        b = re.search(r'^bake_lists\(\) \{\n.*?\n\}\n', POST, re.S | re.M).group(0)
+        self.assertIn('setpriv --reuid="$usr" --regid="$usr" --init-groups --reset-env \\\n'
+                      '    "$bin" --headless --no-sandbox', b)
+        self.assertIn('python3 -I -m http.server --bind 127.0.0.1 --directory "$ws" "$port"', b)
+        self.assertIn('"http://127.0.0.1:$port/"', b)
+        self.assertIn('if [ -x /opt/brave.com/brave/brave ] && command -v python3 > /dev/null && '
+                      'command -v setpriv > /dev/null; then\n'
+                      '  install -d -m 0755 /usr/local/share/browsevm\n'
+                      '  bake_lists /home/web/.browsevm/warm "$BD" /usr/local/share/browsevm/brave-lists-baked\n', POST)
+        # after the Local State seed (the warm run copies it), before the final relabel
+        self.assertLess(POST.index('chmod 0600 "$BD/Local State"'), POST.index('  bake_lists /home/web'))
+        self.assertLess(POST.index('  bake_lists /home/web'), POST.index('restorecon -RF /usr/local/sbin'))
+        self.assertIn('/usr/local/share/browsevm /etc/systemd/system', POST)
 
 
 class BuildGood(unittest.TestCase):

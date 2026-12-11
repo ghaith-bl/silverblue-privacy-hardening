@@ -273,8 +273,8 @@ say "brave policies $(grep -c '^  "' /etc/brave/policies/managed/browsevm.json) 
 # prefs::kAdBlockRegionalFilters = brave.ad_block.regional_filters, {<list uuid>:
 # {"enabled": true}}). UUIDs from brave/adblock-resources filter_lists/list_catalog.json
 # (2026-12-07): annoyances, tracking URLs, Arabic sites, social media, newsletter popups.
-# Every start = this file in a fresh data directory: the lists come through the tunnel
-# from Brave's component server at each start.
+# Every start = this data directory of the image, fresh: the lists themselves are baked
+# into it below, Brave checks for newer ones through the tunnel at each start.
 BD=/home/web/.browsevm/brave
 install -d -m 0700 -o web -g web /home/web/.browsevm "$BD"
 cat > "$BD/Local State" <<'LOCALSTATE'
@@ -289,6 +289,120 @@ LOCALSTATE
 chown web:web "$BD/Local State"
 chmod 0600 "$BD/Local State"
 say "brave filter lists on in Local State: $(grep -c '"enabled": true' "$BD/Local State")"
+
+# Brave's filter lists baked into the image. Brave fetches the list catalog and then the
+# lists only after its first web page, one download after the other (admin 126: the
+# default list 240 s after Brave's start, the extra lists 250 s), and every start begins
+# from this image: without this, about 4 minutes of every session had no lists. So Brave
+# runs once here, headless as web, on a page of our own (127.0.0.1, python3's
+# http.server on a temp dir: nothing from the web is rendered) until the lists are in;
+# the newest version directory of each list goes into the data directory above, the
+# rest of that run is thrown away. Chromium's component installer takes the highest
+# version directory with a manifest it finds there (component_installer.cc
+# SelectComponentVersion; Brave's VerifyInstallation accepts it), Brave still checks for
+# newer lists at every start. The files were checked by Chromium on download (CRX
+# signature, Brave's key hash for each list). --no-sandbox for this one run: the install
+# chroot allows no user namespaces (unshare(2): EPERM in a chroot), and the page is ours.
+# A failed bake does not stop the build: the lists then come at run time, as before.
+# BAKE_REQ: the lists the report checks (name:component id, like its AB list)
+BAKE_REQ="catalog:gkboaolpopklhgplhaaiboijnklogmbc resources:mfddibmblmbccpadfndgakiopmmhebop
+default:iodkpdagapdfkphljnddpjlldadblomo annoyances:omoaeaghhgmiojkeaemjkpkmelmalbgo
+tracking-urls:acjngemejiflkehbcbomjgkbfhjlgioh arabic:mpgdjfnjjmglioiflfioiappfbdbkeno
+social:nbkknaieglghmocpollinelcggiehfco newsletter:kdddfellohomdnfkdhombbddhojklibj"
+# comp_version <dir>: the newest installed version of a component (a version directory
+# with its manifest.json; the component's directory itself exists from registration on)
+comp_version() {
+  local m
+  for m in "$1"/*/manifest.json; do
+    [ -e "$m" ] && basename "$(dirname "$m")"
+  done | sort -V | tail -n 1
+}
+# comp_count <data dir>: how many components are installed there
+comp_count() {
+  local d n=0
+  for d in "$1"/*/; do
+    d=${d%/}
+    [[ ${d##*/} =~ ^[a-p]{32}$ ]] && [ -n "$(comp_version "$d")" ] && n=$((n + 1))
+  done
+  echo "$n"
+}
+# bake_lists <warm dir> <data dir> <list file>: Brave on our page until the BAKE_REQ
+# lists are in and no other list came for two more steps (the catalog's default lists),
+# then every list of the catalog that is in: its newest version into <data dir>, one
+# line "<component id> <version>" per list into <list file> (for the report).
+# BAKE_BRAVE / BAKE_MAX / BAKE_STEP / BAKE_PORT / BAKE_USER / BAKE_TTY: for the tests.
+bake_lists() {
+  local w=$1 bd=$2 mk=$3 ws="$1.site" log="$1.log" cid=gkboaolpopklhgplhaaiboijnklogmbc
+  local bin=${BAKE_BRAVE:-/opt/brave.com/brave/brave} max=${BAKE_MAX:-600} step=${BAKE_STEP:-10}
+  local port=${BAKE_PORT:-8417} usr=${BAKE_USER:-web} tty=${BAKE_TTY:-/dev/ttyS0}
+  local t=0 need="" why="" c0=-1 c1 stable=0 hs bw e id v cv ids n=0 have=0 nreq=0
+  rm -rf "$w" "$ws" "$log"
+  install -d -m 0700 "$w" && install -d -m 0755 "$ws" || return 1
+  cp "$bd/Local State" "$w/Local State"
+  chown -R "$usr:$usr" "$w" 2>/dev/null
+  printf '<!doctype html><title>browsevm</title><p>browsevm build</p><img src="/x.png" alt="">\n' > "$ws/index.html"
+  : > "$ws/x.png"
+  setpriv --reuid="$usr" --regid="$usr" --init-groups --reset-env \
+    python3 -I -m http.server --bind 127.0.0.1 --directory "$ws" "$port" > /dev/null 2>&1 &
+  hs=$!
+  sleep 1
+  setpriv --reuid="$usr" --regid="$usr" --init-groups --reset-env \
+    "$bin" --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run \
+    --no-default-browser-check --user-data-dir="$w" "http://127.0.0.1:$port/" > "$log" 2>&1 &
+  bw=$!
+  while [ "$t" -lt "$max" ]; do
+    need=""
+    for e in $BAKE_REQ; do [ -n "$(comp_version "$w/${e#*:}")" ] || need="$need ${e%%:*}"; done
+    c1=$(comp_count "$w")
+    if [ -z "$need" ]; then
+      if [ "$c1" = "$c0" ]; then stable=$((stable + 1)); else stable=0; fi
+      [ "$stable" -ge 2 ] && break
+    fi
+    c0=$c1
+    kill -0 "$bw" 2>/dev/null || { why="Brave ended by itself"; break; }
+    sleep "$step"
+    t=$((t + step))
+    [ $((t % 60)) -eq 0 ] && echo "browsevm build: Brave's filter lists, $t s, $c1 in" > "$tty"
+  done
+  kill "$bw" 2>/dev/null
+  for e in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do kill -0 "$bw" 2>/dev/null || break; sleep 1; done
+  kill -9 "$bw" 2>/dev/null
+  pkill -KILL -u "$usr" 2>/dev/null
+  kill "$hs" 2>/dev/null
+  wait "$bw" "$hs" 2>/dev/null
+  cv=$(comp_version "$w/$cid")
+  ids=$(for e in $BAKE_REQ; do echo "${e#*:}"; done
+        [ -n "$cv" ] && grep -o '"component_id": *"[a-p]\{32\}"' "$w/$cid/$cv/list_catalog.json" 2>/dev/null |
+          grep -o '[a-p]\{32\}')
+  : > "$mk.new"
+  for id in $(printf '%s\n' $ids | sort -u); do
+    v=$(comp_version "$w/$id")
+    [ -n "$v" ] || continue
+    rm -rf "${bd:?}/$id"
+    mkdir -p "$bd/$id" && cp -a "$w/$id/$v" "$bd/$id/" || continue
+    echo "$id $v" >> "$mk.new"
+    n=$((n + 1))
+  done
+  for e in $BAKE_REQ; do
+    nreq=$((nreq + 1))
+    grep -q "^${e#*:} " "$mk.new" && have=$((have + 1))
+  done
+  chown -R "$usr:$usr" "$bd" 2>/dev/null
+  { echo "built $(date -u +%F)"; cat "$mk.new"; } > "$mk"
+  rm -f "$mk.new"
+  chmod 0644 "$mk"
+  say "brave lists baked: $n components, checked ones $have of $nreq${need:+ (missing:$need)}${why:+, $why} ($t s)"
+  if [ "$have" -lt "$nreq" ]; then
+    tail -n 3 "$log" | cut -c1-150 | while read -r l; do say "brave bake log: $l"; done
+  fi
+  rm -rf "$w" "$ws" "$log"
+}
+if [ -x /opt/brave.com/brave/brave ] && command -v python3 > /dev/null && command -v setpriv > /dev/null; then
+  install -d -m 0755 /usr/local/share/browsevm
+  bake_lists /home/web/.browsevm/warm "$BD" /usr/local/share/browsevm/brave-lists-baked
+else
+  say "brave lists baked: 0 components (no Brave, python3 or setpriv)"
+fi
 
 # guest kernel settings (the kernel arguments are on the bootloader line above). User
 # namespaces stay: both browsers' sandboxes need them.
@@ -595,7 +709,10 @@ B=$(cat /run/browsevm-browser 2>/dev/null)
 # first use), then fetches the list catalog, then the lists, one download after the
 # other: a report run with probes opens one page (browsevm-select), so then wait up to
 # 240 s for an installed version of each, and note when each came (seconds after
-# Brave's start, at most 5 s late). Without a page there is nothing to wait for
+# Brave's start, at most 5 s late). Without a page there is nothing to wait for. The
+# image has the lists baked in (MK: "<component id> <version>" per list, from the build):
+# then each one is there at the first check
+MK=/usr/local/share/browsevm/brave-lists-baked
 AB="catalog:-:gkboaolpopklhgplhaaiboijnklogmbc
 resources:-:mfddibmblmbccpadfndgakiopmmhebop
 default:-:iodkpdagapdfkphljnddpjlldadblomo
@@ -611,11 +728,13 @@ if [ "$B" = brave ] && [ -s /run/browsevm-start-url ]; then
   et=$(ps -o etimes= -p "${p:-0}" 2>/dev/null | tr -d ' ')
   t0=$(( $(date +%s) - ${et:-0} ))
   for _ in $(seq 48); do
+    now=$(( $(date +%s) - t0 ))
+    [ -n "$T1" ] || T1=$now
     miss=0
     for e in $AB; do
       n=${e%%:*}
       [ -n "${AT[$n]}" ] && continue
-      if [ -n "$(list_version "$BD/${e##*:}")" ]; then AT[$n]=$(( $(date +%s) - t0 )); else miss=1; fi
+      if [ -n "$(list_version "$BD/${e##*:}")" ]; then AT[$n]=$now; else miss=1; fi
     done
     [ "$miss" = 0 ] && break
     sleep 5
@@ -682,6 +801,9 @@ fi
   echo "-- Brave filter lists: Local State (brave.ad_block.regional_filters) + list components"
   echo "start page: $(cat /run/browsevm-start-url 2>/dev/null || echo none); data directory: $(ls -A "$BD" 2>/dev/null | wc -l) entries"
   ls_f="$BD/Local State"
+  nb=$(grep -c '^[a-p]' "$MK" 2>/dev/null)
+  echo "ADBLOCK-BAKED ${nb:-0} lists in the image, built $(sed -n 's/^built //p' "$MK" 2>/dev/null | head -n 1)"
+  echo "ADBLOCK-FIRST-CHECK ${T1:--} s after Brave's start"
   for e in $AB; do
     n=${e%%:*}; r=${e#*:}; u=${r%%:*}; c=${r#*:}
     if [ "$u" = - ]; then
@@ -690,7 +812,8 @@ fi
       st=$(grep -o "\"$u\": *{\"enabled\": *[a-z]*}" "$ls_f" 2>/dev/null | grep -o 'true\|false' | head -n 1)
     fi
     v=$(list_version "$BD/$c")
-    echo "ADBLOCK $n enabled ${st:-missing} component ${v:-none} after ${AT[$n]:--} s"
+    bv=$(awk -v i="$c" '$1 == i { print $2 }' "$MK" 2>/dev/null)
+    echo "ADBLOCK $n enabled ${st:-missing} component ${v:-none} after ${AT[$n]:--} s baked ${bv:--}"
   done
   # the main exploit mitigations of every renderer (the processes that run the pages):
   # V8 JIT off (--jitless in --js-flags, from DefaultJavaScriptJitSetting 2; then no
@@ -833,8 +956,8 @@ ExecStart=/usr/local/sbin/browsevm-select
 WantedBy=graphical.target
 UNIT
 systemctl enable browsevm-select.service >/dev/null 2>&1
-restorecon -RF /usr/local/sbin /usr/local/bin /etc/systemd/system /etc/pam.d/cage \
-  /etc/brave /home/web 2>/dev/null
+restorecon -RF /usr/local/sbin /usr/local/bin /usr/local/share/browsevm /etc/systemd/system \
+  /etc/pam.d/cage /etc/brave /home/web 2>/dev/null
 
 # the base is updated by the host admin only; every start is a throwaway overlay
 systemctl disable dnf-makecache.timer 2>/dev/null
