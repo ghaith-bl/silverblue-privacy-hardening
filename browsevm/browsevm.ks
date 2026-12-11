@@ -707,7 +707,9 @@ fi
   echo "-- Brave filter lists: Local State (brave.ad_block.regional_filters) + list components"
   echo "start page: $(cat /run/browsevm-start-url 2>/dev/null || echo none); data directory: $(ls -A "$BD" 2>/dev/null | wc -l) entries"
   ls_f="$BD/Local State"
-  nb=$(grep -c '^[a-p]' "$MK" 2>/dev/null)
+  # list lines only ("<32 letters a-p> <version>"): the "built <date>" line starts with
+  # a letter of a-p too (admin 129 counted 17 for 16 lists)
+  nb=$(grep -c '^[a-p]\{32\} ' "$MK" 2>/dev/null)
   echo "ADBLOCK-BAKED ${nb:-0} lists in the image, built $(sed -n 's/^built //p' "$MK" 2>/dev/null | head -n 1)"
   echo "ADBLOCK-FIRST-CHECK ${T1:--} s after Brave's start"
   for e in $AB; do

@@ -88,6 +88,7 @@ PENDING=/run/browsevm-update-pending  # an update was due while the VM ran (brow
 LIB=/usr/local/lib/browsevm           # root-owned: copy run by browsevm-update.service, viewer relay
 CTL=/usr/local/sbin/browsevm-ctl      # installed copy of browsevm-ctl.sh (start / stop)
 INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good build
+CHECKF=/var/lib/browsevm/check.info   # the last browser version check (the launcher warns from it)
 PULSE_DIR=/etc/pipewire/pipewire-pulse.conf.d   # the viewer's restricted sound socket (browsevm-pulse.conf)
 VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
@@ -95,6 +96,7 @@ UNITS=(browsevm@brave.service)
 SYSCPU=${BROWSEVM_SYSCPU:-/sys/devices/system/cpu}   # CPU topology (tests point it elsewhere)
 V=(virsh -q -c qemu:///system)
 TMPD=""
+VT_OUT=""        # the last version_tool output (record_check keeps its browser lines)
 trap '[[ -n $TMPD ]] && rm -rf "$TMPD"' EXIT
 
 ok()   { printf '\033[32m[+]\033[0m %s\n' "$*"; }
@@ -105,7 +107,7 @@ die()  { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 plain() { LC_ALL=C tr -d '\r' | LC_ALL=C tr -cd '\11\12\40-\176'; }
 
 cmd_build() {
-  local force=0 keep=0 iso="" url tmp log started_net=0 state c probe kbps host
+  local force=0 keep=0 iso="" url tmp log started_net=0 state c probe kbps host mb
   local location label vi rc t0 size last extra
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -163,8 +165,9 @@ cmd_build() {
   [[ $c == ok ]] || die "Fedora $FEDORA install tree not reachable: $url"
   ok "install tree: Fedora $FEDORA"
 
-  # speed probe: the install pulls ~2.5 GB (initrd, installer image, packages) through
-  # Mullvad; a slow mirror / relay turns that into many hours with a silent screen
+  # speed probe: the install pulls about 0.9 GB with the kept ISO (packages: admin 129
+  # 792 MiB, Brave's lists, metadata), about 1.7 GB without it (+ initrd and installer
+  # image) through Mullvad; a slow mirror / relay turns that into hours with a silent screen
   probe=$(curl -fsSL --max-time 40 -o /dev/null -w '%{speed_download} %{url_effective}' \
           "${url}images/pxeboot/vmlinuz" 2>/dev/null || true)
   kbps=${probe%% *}
@@ -172,7 +175,9 @@ cmd_build() {
   [[ $kbps =~ ^[0-9]+$ ]] || kbps=0
   kbps=$(( kbps / 1024 ))
   host=$(sed -E 's|^[^ ]* https?://([^/]+)/.*|\1|' <<<"$probe")
-  ok "speed probe: ${kbps} KB/s from ${host:-?} (about $(( kbps > 0 ? 2500 * 1024 / kbps / 60 : 0 )) min for 2.5 GB)"
+  mb=1700
+  [[ -n $iso ]] && mb=900
+  ok "speed probe: ${kbps} KB/s from ${host:-?} (about $(( kbps > 0 ? mb * 1024 / kbps / 60 : 0 )) min for $mb MB)"
   if (( kbps < MIN_KBPS )); then
     die "too slow (< $MIN_KBPS KB/s): try another VPN relay, then rerun; BROWSEVM_MIN_KBPS=0 builds anyway"
   fi
@@ -304,8 +309,33 @@ version_tool() {
           setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
                   --inh-caps=-all --bounding-set=-all \
           /usr/bin/python3 -I -B - "$@" < "$VERSION_PY" 2>&1) || rc=$?
-  [[ -n $out ]] && printf '%s\n' "$out" | plain | sed 's/^/  /'
+  VT_OUT=$(printf '%s\n' "$out" | plain)
+  [[ -n $out ]] && printf '%s\n' "$VT_OUT" | sed 's/^/  /'
   return "$rc"
+}
+
+# record_check <exit of version_tool newest>: $CHECKF for the launcher, world-readable like
+# base.info (the daily user's launcher warns when the VM would start with an old Brave:
+# audit L3). Lines: "checked <epoch> same|newer|failed", "last-ok <epoch>" (the last check
+# that worked), and each browser's line of the check, only in its expected shape (the
+# version text came from a repository's metadata)
+record_check() {
+  local res now ok_t
+  case $1 in 0) res=same ;; 1) res=newer ;; *) res=failed ;; esac
+  now=$(date +%s)
+  ok_t=$(awk '$1 == "last-ok" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$CHECKF" 2>/dev/null || true)
+  [[ $res == failed ]] || ok_t=$now
+  install -d -m 0755 "${CHECKF%/*}" || { warn "could not make ${CHECKF%/*}"; return 0; }
+  if {
+       echo "checked $now $res"
+       if [[ -n $ok_t ]]; then echo "last-ok $ok_t"; fi
+       printf '%s\n' "${VT_OUT:-}" |
+         grep -E '^[a-z][a-z0-9-]*: base (none|[0-9A-Za-z._+~^-]+), repository [0-9A-Za-z._+~^-]+: (newer|same)$' || true
+     } > "$CHECKF.new" && chmod 0644 "$CHECKF.new" && mv -f "$CHECKF.new" "$CHECKF"; then
+    :
+  else
+    rm -f "$CHECKF.new"; warn "could not write $CHECKF"
+  fi
 }
 
 # 0 = a repository has a newer browser than the base (rebuild); 1 = not, or the check
@@ -313,6 +343,7 @@ version_tool() {
 newer_out() {
   local rc=0
   version_tool newest "$FEDORA" "$(cat "$INFO" 2>/dev/null || true)" || rc=$?
+  record_check "$rc"
   case $rc in
     0) return 1 ;;
     1) return 0 ;;
@@ -326,9 +357,10 @@ cmd_newest() {
   [[ $EUID -eq 0 ]] || die "run with sudo"
   [[ -f $INFO ]] || warn "no $INFO yet: every browser counts as newer"
   version_tool newest "$FEDORA" "$(cat "$INFO" 2>/dev/null || true)" || rc=$?
+  record_check "$rc"
   case $rc in
     0) ok "the base has the newest browsers" ;;
-    1) ok "a newer browser is out: the next daily run rebuilds (now: sudo $0 update)" ;;
+    1) ok "a newer browser is out: the next check rebuilds (10 min after boot, every 6 h; now: sudo $0 update)" ;;
     *) warn "check failed (exit $rc)" ;;
   esac
   return "$rc"
@@ -420,6 +452,7 @@ cmd_update() {
     swap_in 0
     install -d -m 0755 "${INFO%/*}"
     printf '%s\n' "$new_info" > "$INFO"
+    chmod 0644 "$INFO"     # the launcher (daily user) reads the date
     ok "new base image in place (one rename), the old one deleted"
     echo "-- before:"
     if [[ -n $old_info ]]; then printf '%s\n' "$old_info" | grep -v '^built '; else echo "(no $INFO yet)"; fi

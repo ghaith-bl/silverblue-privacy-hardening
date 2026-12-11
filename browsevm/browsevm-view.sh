@@ -23,12 +23,17 @@
 #   BROWSEVM_RELAY=0 / BROWSEVM_SANDBOX=0 in front: that layer off for this start
 # - every end of the viewer: one line to the journal (journalctl -t browsevm):
 #   exit status, layers, the relay's queue / wait numbers. No content
+# - an old image: a note before the start (the start goes on) when the base is 8 days
+#   old or more, when the last version check found a newer Brave than the base's, or when
+#   no check worked for 2 days (base.info / check.info, written by root's browsevm.sh)
 #
 set -uo pipefail
 
 BROWSER=${1:-brave}
 SOCK=/run/browsevm/spice.sock
 BUILD_LOCK=/run/browsevm-build.lock   # held while the base image is rebuilt
+INFO=/var/lib/browsevm/base.info      # "built <epoch> ...": the base image's date
+CHECKF=/var/lib/browsevm/check.info   # the last browser version check (browsevm.sh)
 RELAY_PY=/usr/local/lib/browsevm/browsevm-wlrelay.py
 RV=/usr/bin/remote-viewer
 PY=/usr/bin/python3
@@ -45,6 +50,33 @@ note() {
 }
 
 log() { logger -t browsevm -- "$*" 2>/dev/null || true; }
+
+# image_notes: a note when this start would get an old Brave (audit L3: a fixed Brave
+# reaches the VM only with a new base image). Both files are root's, world-readable; a
+# missing or odd value = no note from it. Only version lines of the expected shape are shown
+image_notes() {
+  local now built age checked="" res="" lastok line days
+  now=$(date +%s)
+  built=$(awk '$1 == "built" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$INFO" 2>/dev/null)
+  [[ -n $built ]] || return 0
+  age=$(( (now - built) / 86400 ))
+  if (( age >= 8 )); then
+    note "the VM's image is $age days old (rebuilt at 7): Brave in it may miss fixes; the update checks 10 min after boot and every 6 h"
+  fi
+  read -r _ checked res _ < <(awk '$1 == "checked" { print; exit }' "$CHECKF" 2>/dev/null) || true
+  if [[ $checked =~ ^[0-9]+$ && $res == newer ]] && (( checked > built )); then
+    line=$(grep -m1 -E '^brave-browser: base (none|[0-9A-Za-z._+~^-]+), repository [0-9A-Za-z._+~^-]+: newer$' "$CHECKF" 2>/dev/null)
+    note "a newer Brave is out than the one in the VM's image${line:+ (${line#brave-browser: })}: the image is not rebuilt yet (admin: journalctl -u browsevm-update.service)"
+  fi
+  lastok=$(awk '$1 == "last-ok" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$CHECKF" 2>/dev/null)
+  if [[ -n $lastok ]]; then
+    days=$(( (now - lastok) / 86400 ))
+    if (( days >= 2 )); then
+      note "no Brave version check worked for $days days (network?): a newer Brave may be out (admin: journalctl -u browsevm-update.service)"
+    fi
+  fi
+  return 0
+}
 
 [[ $EUID -ne 0 ]] || { echo "browsevm: run as the daily user, not root" >&2; exit 2; }
 case $BROWSER in
@@ -94,6 +126,7 @@ if [[ -e $BUILD_LOCK ]] && exec 7< "$BUILD_LOCK" && ! flock -n -s 7; then
   note "the VM's image is being rebuilt (update): try again in about 25 min"; exit 1
 fi
 exec 7<&-
+image_notes
 # a VM left running without a window (logout, a viewer crash): stopped first, so every
 # window is a new clean VM
 if systemctl is-active --quiet "$UNIT"; then

@@ -448,3 +448,132 @@ class UpdateTimerTest(unittest.TestCase):
                       "systemctl start --no-block browsevm-update.service'\n", u)
         with open(os.path.join(ROOT, "browsevm", "browsevm.sh")) as f:
             self.assertIn("\nPENDING=/run/browsevm-update-pending ", f.read())
+
+
+def shell_func(path, name):
+    with open(path) as f:
+        sh = f.read()
+    start = sh.index(f"\n{name}() ") + 1
+    return sh[start:sh.index("\n}\n", start) + 3]
+
+
+class CheckRecordTest(unittest.TestCase):
+    """browsevm.sh record_check: the last version check for the launcher (audit L3)."""
+
+    SH = os.path.join(ROOT, "browsevm", "browsevm.sh")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d)
+        self.f = os.path.join(self.d, "lib", "check.info")
+
+    def record(self, rc, out, now=1800000000):
+        script = ('warn() { echo "WARN $*"; }\ndate() { echo "$NOW"; }\n'
+                  + shell_func(self.SH, "record_check")
+                  + 'set -euo pipefail\nrecord_check "$1"\n')
+        r = subprocess.run(["bash", "-c", script, "t", str(rc)], capture_output=True, text=True,
+                           timeout=30, env={"PATH": "/usr/bin:/bin", "CHECKF": self.f,
+                                            "VT_OUT": out, "NOW": str(now)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.f) as fh:
+            return fh.read()
+
+    def test_results(self):
+        line = "brave-browser: base 1.101.63-1, repository 1.101.70-1: newer"
+        got = self.record(1, line + "\nsome other line\n")
+        self.assertEqual(got, f"checked 1800000000 newer\nlast-ok 1800000000\n{line}\n")
+        self.assertEqual(os.stat(self.f).st_mode & 0o777, 0o644)
+        got = self.record(0, "brave-browser: base 1.2-1, repository 1.2-1: same", now=1800000100)
+        self.assertTrue(got.startswith("checked 1800000100 same\nlast-ok 1800000100\n"))
+
+    def test_failed_keeps_the_last_good_one(self):
+        self.record(0, "", now=1800000000)
+        got = self.record(2, "brave-browser: base 1.2-1, repository: check failed: x",
+                          now=1800009000)
+        self.assertEqual(got, "checked 1800009000 failed\nlast-ok 1800000000\n")
+        os.remove(self.f)
+        self.assertEqual(self.record(2, "", now=5), "checked 5 failed\n")   # never worked
+
+    def test_only_lines_of_the_expected_shape(self):
+        bad = ("brave-browser: base 1.2-1, repository <b>9</b>: newer\n"
+               "brave-browser: base 1.2-1, repository 9 $(x): newer\n"
+               "x: base 1, repository 2: newer extra\n")
+        self.assertEqual(self.record(1, bad), "checked 1800000000 newer\nlast-ok 1800000000\n")
+
+    def test_both_checks_record(self):
+        for name in ("newer_out", "cmd_newest"):
+            f = shell_func(self.SH, name)
+            self.assertLess(f.index("version_tool newest"), f.index('record_check "$rc"'), name)
+
+
+class LauncherNotesTest(unittest.TestCase):
+    """browsevm-view.sh image_notes: a note before a start with an old Brave; never stops
+    the start."""
+
+    SH = os.path.join(ROOT, "browsevm", "browsevm-view.sh")
+    NOW = 1800000000
+    DAY = 86400
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d)
+        self.info = os.path.join(self.d, "base.info")
+        self.check = os.path.join(self.d, "check.info")
+
+    def notes(self, info=None, check=None):
+        for path, text in ((self.info, info), (self.check, check)):
+            if text is None:
+                if os.path.exists(path):
+                    os.remove(path)
+            else:
+                with open(path, "w") as fh:
+                    fh.write(text)
+        script = ('note() { echo "NOTE $*"; }\ndate() { echo "$NOW"; }\n'
+                  + shell_func(self.SH, "image_notes") + 'set -uo pipefail\nimage_notes\necho "rc $?"\n')
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                           env={"PATH": "/usr/bin:/bin", "INFO": self.info, "CHECKF": self.check,
+                                "NOW": str(self.NOW)})
+        self.assertEqual(r.stderr, "")
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[-1], "rc 0")
+        return [l for l in lines if l.startswith("NOTE ")]
+
+    def built(self, days):
+        return f"built {self.NOW - days * self.DAY} 2026-12-11T20:33:00+03:00\nbrowser brave-browser-1.101.63-1.x86_64\n"
+
+    def test_fresh_image_no_note(self):
+        self.assertEqual(self.notes(self.built(1), f"checked {self.NOW - 600} same\nlast-ok {self.NOW - 600}\n"), [])
+        self.assertEqual(self.notes(None, None), [])            # no base.info: nothing to say
+        self.assertEqual(self.notes(self.built(1), None), [])
+        self.assertEqual(self.notes("built x\n", "checked y newer\n"), [])
+
+    def test_old_image(self):
+        n = self.notes(self.built(9), f"checked {self.NOW - 600} same\nlast-ok {self.NOW - 600}\n")
+        self.assertEqual(len(n), 1)
+        self.assertIn("image is 9 days old", n[0])
+        self.assertEqual(self.notes(self.built(7), None), [])   # rebuilt at 7: no note yet
+
+    def test_newer_brave_after_the_build(self):
+        line = "brave-browser: base 1.101.63-1, repository 1.101.70-1: newer"
+        n = self.notes(self.built(2), f"checked {self.NOW - 600} newer\nlast-ok {self.NOW - 600}\n{line}\n")
+        self.assertEqual(len(n), 1)
+        self.assertIn("(base 1.101.63-1, repository 1.101.70-1: newer)", n[0])
+        # the check was before this base was built: the base has it already
+        self.assertEqual(self.notes(self.built(2), f"checked {self.NOW - 3 * self.DAY} newer\n"
+                                    f"last-ok {self.NOW - 600}\n{line}\n"), [])
+        # an odd version line is not shown, the note still comes
+        n = self.notes(self.built(2), f"checked {self.NOW - 600} newer\n"
+                       "brave-browser: base 1, repository <b>2</b>: newer\n")
+        self.assertEqual(len(n), 1)
+        self.assertNotIn("<b>", n[0])
+
+    def test_no_check_worked(self):
+        n = self.notes(self.built(1), f"checked {self.NOW - 600} failed\nlast-ok {self.NOW - 3 * self.DAY}\n")
+        self.assertEqual(len(n), 1)
+        self.assertIn("for 3 days", n[0])
+
+    def test_called_before_the_start_after_the_lock(self):
+        with open(self.SH) as f:
+            sh = f.read()
+        main = sh[sh.index("\nexec 7<&-\n"):]
+        self.assertLess(main.index("\nimage_notes\n"), main.index('systemctl start "$UNIT"'))

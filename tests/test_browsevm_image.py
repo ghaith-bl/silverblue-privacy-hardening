@@ -473,6 +473,18 @@ class ReportFunctions(unittest.TestCase):
         self.assertIn('''echo "ADBLOCK-FIRST-CHECK ${T1:--} s after Brave's start"''', r)
         self.assertIn('if [ -n "$(list_version "$BD/${e##*:}")" ]; then AT[$n]=$now;', r)
 
+    def test_baked_count_is_the_lists_only(self):
+        """admin 129: ADBLOCK-BAKED 17 for 16 lists (the "built <date>" line counted)."""
+        line = re.search(r'^ *nb=\$\(grep .*\)$', heredoc('REPORT'), re.M).group(0)
+        with tempfile.TemporaryDirectory() as d:
+            mk = os.path.join(d, 'baked')
+            with open(mk, 'w', encoding='ascii') as f:
+                f.write('built 2026-12-11\n' + ''.join(f'{c * 32} 1.0.{i}\n'
+                                                       for i, c in enumerate('abcdefghijklmnop')))
+            r = subprocess.run(['bash', '-c', line + '; echo "$nb"'], capture_output=True,
+                               text=True, timeout=30, env=dict(ENV, MK=mk))
+        self.assertEqual(r.stdout.strip(), '16', r.stderr)
+
 
 FAKE_BRAVE = r'''#!/bin/bash
 # a made-up Brave for bake_lists: registers components (directory first), then
