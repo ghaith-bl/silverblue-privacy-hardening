@@ -63,7 +63,7 @@ sudo systemctl stop 'browsevm@*' && sudo systemctl disable --now browsevm-update
 sudo virsh undefine browsevm 2>/dev/null   # installs before 2026-12-07 only (later: transient, nothing defined)
 sudo rm /etc/systemd/system/browsevm@.service /etc/systemd/system/browsevm-update.{service,timer}
 sudo rm /etc/polkit-1/rules.d/60-browsevm.rules /usr/local/sbin/browsevm-ctl /usr/local/bin/browsevm
-sudo rm /usr/local/share/applications/browsevm{,-brave}.desktop && sudo systemctl daemon-reload
+sudo rm -f /usr/local/share/applications/browsevm{,-brave}.desktop && sudo systemctl daemon-reload   # browsevm.desktop: installs before 2026-12-11
 sudo rm /etc/pipewire/pipewire-pulse.conf.d/99-browsevm.conf   # viewer's sound socket + module loading back (log out and in)
 sudo rm -r /usr/local/lib/browsevm /var/lib/browsevm   # root copy for the timer, base.info
 sudo rmdir /var/lib/libvirt/browsevm-run          # tmpfs mount point (unmounted at stop)
@@ -101,6 +101,7 @@ sudo systemctl disable --now flatpak-update-system.timer && sudo systemctl --glo
 sudo systemctl disable --now browsevm-update.timer   # browsevm: no automatic base rebuild
 BROWSEVM_RELAY=0 BROWSEVM_SANDBOX=0 browsevm brave   # browsevm viewer, beta layers off for one start
 git revert <viewer commit> && sudo DAILY_USER=<daily> browsevm/browsevm.sh install   # ... for good (VM off)
+git revert <browser removal commit> && sudo browsevm/browsevm.sh build --force && sudo DAILY_USER=<daily> browsevm/browsevm.sh install   # browsevm: Mullvad Browser back (VM off)
 sudo setsebool -P virt_use_usb on virt_use_nfs on   # svirt: Fedora's defaults
 sudo sed -i 's/^security_require_confined = 1/#security_require_confined = 1/' /etc/libvirt/qemu.conf && sudo systemctl restart virtqemud
 sudo systemctl disable --now fwupd-refresh.timer     # no firmware metadata at all

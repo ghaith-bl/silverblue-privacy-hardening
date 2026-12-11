@@ -151,7 +151,7 @@ sudo browsevm/browsevm.sh build       # browsevm step 2: base image (unattended 
 sudo DAILY_USER=<daily> browsevm/browsevm.sh install
                                       # browsevm step 3: domain, units, polkit rule, launchers,
                                       # daily update timer (needs virt-viewer layered); then
-                                      # "browsevm Mullvad" / "browsevm Brave" in the app grid
+                                      # "browsevm Brave" in the app grid
 sudo browsevm/browsevm.sh report      # the kiosk's own state (one start with a serial port)
 sudo browsevm/browsevm.sh update      # new base image now (the timer: 7 days, or a newer browser)
 sudo browsevm/browsevm.sh newest      # repositories' newest browsers vs the base
@@ -205,7 +205,7 @@ sudo harden-check --accept            # after a change you made or an OS update:
 | `netprivacy`  | not CIS: random MAC, no hostname in DHCP, generic hostname (also a kernel arg), DHCP ids from that MAC, IPv6 temporary addresses, LLMNR + mDNS off, NetworkManager hands systemd-resolved no network's DNS (`dns=none`, `systemd-resolved=false`), no DNS servers and IPv6 off in Wi-Fi / cable profiles; a new network's profile gets the same on its first connect (NetworkManager dispatcher hook) | new device on the router each connect; prompt shows `localhost`; no DNS without the tunnel; no IPv6 on Wi-Fi / cable |
 | `mullvad`     | not CIS: Mullvad management socket only for group `mullvad`, the admin in it | `mullvad` CLI for the admin only |
 | `kvmlan`      | not CIS: table `inet kvmlan`, Mullvad's split tunneling marks on host <-> VM packets of `MULLVAD_VM_BRIDGES` only (no accept / drop) | VM lease + host <-> VM ssh with Allow LAN off; VM internet only via the tunnel |
-| `browsevm`    | not CIS: throwaway VM for random links ([docs/browsevm.md](docs/browsevm.md)). Section: libvirt network `browse` (own bridge, not autostarted), firewalld zone `browsevm` + policies (to the host: DHCP, DNS to its own bridge address only). `browsevm/browsevm.sh`: `build` (unattended Fedora minimal, cage kiosk, Mullvad Browser at Safer + Brave with managed policies, kiosk user confined `user_u`), `install` (domain on a RAM overlay, `browsevm@<browser>.service`, polkit rule, two launchers, `browsevm-update.timer`: 10 min after boot and every 6 h), `report`, `update` (new base at 7 days or when a browser is newer, never an older browser), `newest`. Viewer (beta): through an own Wayland relay (no drops when GNOME Shell is busy), inside a bwrap sandbox, sound through its own restricted socket (play only) | app grid `browsevm Mullvad` / `browsevm Brave`: a clean VM per window; its traffic: tunnel only, never the LAN, a lab VM or the host (DNS of its bridge only) |
+| `browsevm`    | not CIS: throwaway VM for random links ([docs/browsevm.md](docs/browsevm.md)). Section: libvirt network `browse` (own bridge, not autostarted), firewalld zone `browsevm` + policies (to the host: DHCP, DNS to its own bridge address only). `browsevm/browsevm.sh`: `build` (unattended Fedora minimal, cage kiosk, Brave with managed policies and its filter lists baked in, kiosk user confined `user_u`), `install` (domain on a RAM overlay, `browsevm@brave.service`, polkit rule, launcher, `browsevm-update.timer`: 10 min after boot and every 6 h), `report`, `update` (new base at 7 days or when Brave is newer, never an older Brave), `newest`. Viewer (beta): through an own Wayland relay (no drops when GNOME Shell is busy), inside a bwrap sandbox, sound through its own restricted socket (play only) | app grid `browsevm Brave`: a clean VM per window; its traffic: tunnel only, never the LAN, a lab VM or the host (DNS of its bridge only) |
 | `svirt`       | not CIS: SELinux booleans `SVIRT_OFF_BOOLEANS` off (a VM's QEMU process gets no host USB device, no NFS file), `/etc/libvirt/qemu.conf` `security_require_confined = 1` (libvirt refuses a domain that asks to run without sVirt) | no USB passthrough to a VM, no VM disk on NFS |
 | `usbguard`    | not CIS: rules from the devices present, CLI root only, `usb-allow-storage`, GNOME usb-protection off. Run twice: start + test, then enable | only known devices work, locked or not; flash drive: `sudo usb-allow-storage` |
 | `appunit`     | not CIS: apps in `APP_UNITS` start as `app-<id>@<pid>.service` (Brave left GNOME Shell's cgroup) | the app in its own unit; after a Brave update run it again |
@@ -301,8 +301,7 @@ signed, the release tags are. GitHub shows the tag as Verified. How the tags are
   kernel's audit backlog (`audit_backlog_limit=8192`): records past it are lost. Not
   silent: the kernel's `audit_lost` / `backlog limit exceeded` lines show in sectop's
   kernel box
-- browsevm: isolation, not anonymity (same VPN exit as the host unless the Mullvad
-  extension's proxy is used); 4 GiB RAM while it runs; each rebuild downloads about
+- browsevm: isolation, not anonymity (the same VPN exit as the host); 4 GiB RAM while it runs; each rebuild downloads about
   2.5 GB through the tunnel
 - The OpenSCAP profile is still a DRAFT in scap-security-guide
 
@@ -310,7 +309,7 @@ signed, the release tags are. GitHub shows the tag as Verified. How the tags are
 
 - 0.2.2: every section tested end to end in a VM, the live-network ones too
 - after a VM test: an exec allowlist for the daily user (fapolicyd, or an SELinux confined
-  user); Tor Browser in browsevm; a signed unified kernel image once Fedora's sealed images
+  user); a signed unified kernel image once Fedora's sealed images
   are official ([THREAT_MODEL](docs/THREAT_MODEL.md))
 - admin scripts: nothing left running after a script ends; sudo from a root-owned export of
   the checked tree, not from the admin's clone

@@ -163,14 +163,13 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   libvirt's own zone / policies without ssh, tftp, IPv6. kvmlan marks for the bridge
   (lease with Allow LAN off). Not autostarted.
   Inside the VM (choices, docs/browsevm.md):
-  - Mullvad Browser as shipped (no policy of ours: the same look as its other users),
-    security level Safer at every start; NoScript applies it, its button stays hidden
-    (the browser's default). Brave as the second browser (a site that breaks in Mullvad
-    Browser): managed policies, JIT / V8 optimizers off (its "Safer"), no extension,
+  - Brave, the only browser (Mullvad Browser as a second one until 2026-12-11: removed
+    for a smaller image and a shorter build): managed policies, JIT / V8 optimizers off
+    (its "Safer"), no extension,
     nothing sent by itself, no downloads, five extra filter lists of Brave's own catalog
     (Local State, fetched as Brave components; all lists baked into the image at build
     time by one headless Brave run without its sandbox on a local page)
-  - both vendors' signing keys pinned by fingerprint in the kickstart (a new key = the
+  - Brave's signing keys pinned by fingerprint in the kickstart (a new key = the
     build stops until it is checked and added by hand)
   - guest kernel hardened like the host (KSPP kernel arguments, sysctl file, no IPv6);
     the kiosk may not run files from its home / tmp (`user_exec_content` off; a small
@@ -181,7 +180,7 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   - base image updated by itself: rebuilt from the kept ISO when 7 days old or when a
     repository has a newer browser (`browsevm-update.timer`, boot + every 6 h), not by hand; a
     build with a browser older than before is not taken. Nothing in the VM updates itself (every start
-    is the base again); a new base = newest Fedora packages and both browsers
+    is the base again); a new base = newest Fedora packages and Brave
   On the host, the window (beta, 2026-11-18): remote-viewer only through an own Wayland
   relay (GTK 3 ends the viewer when GNOME Shell reads late) and inside a bwrap sandbox (no
   network, no home, no session bus, no devices, only its three sockets). Cost: a Python

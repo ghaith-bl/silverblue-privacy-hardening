@@ -10,8 +10,7 @@ beta (2026-11-18).
 ## Goal
 - random links kept away from the daily user's files and the system: an exploit must
   escape the browser, the guest kernel and QEMU (sVirt, below) first
-- a browser only (Mullvad Browser or Brave, chosen per start), sound on, 4 GiB RAM, CPU
-  graphics (no GPU)
+- a browser only (Brave), sound on, 4 GiB RAM, CPU graphics (no GPU)
 - nothing leaves the VM: no clipboard, no shared folder, no USB, no file export
 - refs: NIST SP 800-53 SC-44 (detonation chambers), SC-39 (process isolation), AC-6;
   CIS Controls v8.1 Control 9 (email and web browser protections); Qubes OS disposable VMs
@@ -25,15 +24,16 @@ beta (2026-11-18).
 
 ## Shape
 - guest: Fedora minimal + `cage` (Wayland kiosk) + one browser full screen, auto login of
-  a user without sudo: Mullvad Browser (as shipped, security level Safer) or Brave
-  (managed policies), the host picks per start (two app grid entries). Nothing else
+  a user without sudo: Brave (managed policies), one app grid entry. Nothing else.
+  Mullvad Browser was a second browser until 2026-12-11 (removed: a smaller image, a
+  shorter build and report, one browser to keep up to date)
 - disk: base image `/var/lib/libvirt/images/browsevm-base.qcow2`, never the VM's own
   disk. The VM runs on a qcow2 overlay made new at every start, in RAM (tmpfs), gone at
   stop: every start is clean, downloads / cookies / malware gone at power off, not
   written to the disk itself (tmpfs; its pages may go to swap, below). The base is
   read-only for the VM (SELinux label, below)
-- updates: a new base built from the kept ISO (`update`, about 10 min, both browsers and
-  Fedora at their newest): `browsevm-update.timer` checks 10 min after every boot and
+- updates: a new base built from the kept ISO (`update`, about 15-20 min, Brave and Fedora
+  at their newest): `browsevm-update.timer` checks 10 min after every boot and
   every 6 h, rebuilds when the base is 7 days old or a repository has a newer browser
   (below)
 - 4 GiB RAM, 2 vCPU, base disk ~12 GiB
@@ -94,8 +94,7 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 - `/run/browsevm-last-build`: path of this build's serial log (for `update`)
 - before anything is touched: install tree reachable (6 tries, 10 s apart: a VPN that
   just reconnected), speed probe (`images/pxeboot/vmlinuz` of the tree; under
-  `BROWSEVM_MIN_KBPS`, 200 KB/s, it stops), Mullvad's and Brave's rpm repositories
-  reachable
+  `BROWSEVM_MIN_KBPS`, 200 KB/s, it stops), Brave's rpm repository reachable
 - the install writes `browsevm-base.new.qcow2`, never the base: the base changes in one
   rename (same directory) only after a good build (build by hand: the base before ->
   `.old`). Power off, shutdown, a kill or a lost network mid-build: the base stays as it
@@ -107,8 +106,8 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   browsevm-update.service`
 - network `browse` during the install (started and stopped again if it was off):
   packages come through Mullvad like any VM traffic
-- kickstart: Fedora `@core` + cage + Xwayland + gtk3 and the other libraries a Firefox
-  build needs + pipewire + mesa (CPU rendering) + DejaVu / Noto Arabic fonts + gnupg2
+- kickstart: Fedora `@core` + cage + Xwayland + gtk3 and the desktop libraries of the
+  list before 2026-12-11 (a smaller list: only after a test build) + pipewire + mesa (CPU rendering) + DejaVu / Noto Arabic fonts + gnupg2
   (key check below); no firefox, openssh-server, qemu-guest-agent,
   spice-vdagent, plymouth. root locked, user `web` locked password, no sudo. SELinux
   enforcing, firewalld zone drop, no sshd, dnf-makecache off, journal volatile, UTC,
@@ -120,11 +119,11 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   `kernel.unprivileged_bpf_disabled=1`, `vm.unprivileged_userfaultfd=0`,
   `kernel.kptr_restrict=2`, `kernel.dmesg_restrict=1`, `kernel.kexec_load_disabled=1`,
   `kernel.yama.ptrace_scope=2`, `kernel.sysrq=0`, `dev.tty.ldisc_autoload=0` (the host's
-  KSPP choices, docs/deviations.md). User namespaces stay: both browsers' sandboxes use
+  KSPP choices, docs/deviations.md). User namespaces stay: Brave's sandbox uses
   them. `systemd.tty.term.console=dumb systemd.tty.term.ttyS0=dumb`: no colours, terminal
   queries or OSC 3008 marks from systemd on the serial port of report runs
 - kiosk: `cage@tty1.service` (cage wiki unit, `PAMName=cage`) runs
-  `/usr/local/bin/browsevm-kiosk`: the chosen browser full screen, in the foreground for as long
+  `/usr/local/bin/browsevm-kiosk`: Brave full screen, in the foreground for as long
   as one of its processes lives (its start script may detach), then cage ends and the
   unit starts both again (`RestartSec=2`). CPU renderer (`WLR_RENDERER=pixman`), keyboard us + ara
   (Alt+Shift). `NoNewPrivileges=yes`: nothing the browser starts gains privileges through
@@ -142,10 +141,9 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   boot: `user_t` may not run anything from its home or /tmp (a stage-2 payload), only
   what the image installed. The boolean also carries `map` (Fedora's exec permission
   set has it, and it is the only rule giving `user_t` map on those files). Off alone
-  (first try): Mullvad Browser's database shared memory and the accessibility bus's
-  settings were denied (`map`), the bus aborted, and Brave did not start. The image's
-  own module `browsevm_map`
-  (`semodule -n -i`, CIL: `allow user_t user_home_type (file (map))`, same for
+  (first try, Mullvad Browser still in the image): its database shared memory and the
+  accessibility bus's settings were denied (`map`), the bus aborted, and Brave did not
+  start. The image's own module `browsevm_map` (`semodule -n -i`, CIL: `allow user_t user_home_type (file (map))`, same for
   `user_tmp_t`) gives read / write mappings back, never `execute`: execve and executable
   mappings of those files stay denied. A good build needs `BROWSEVM: selinux module
   browsevm_map installed`
@@ -155,32 +153,19 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   logind `NAutoVTs=0`, cage `Conflicts=` both. `serial-getty@` masked too (the install's
   `console=ttyS0` stays on the kernel line: systemd started a login prompt on the serial
   port of report runs)
-- browser: Mullvad Browser (the Tor Browser without Tor, made by the Tor Project with
-  Mullvad; Privacy Guides' pick for anti-fingerprinting together with a VPN). Why not
-  Firefox + our policy: every session here is a new profile behind the same VPN, so what
-  is left to link sessions is the browser's fingerprint, and that is what this browser
-  makes the same for all its users. So it is left as shipped (uBlock Origin, NoScript and
-  the Mullvad extension come with it): no policy, no extra add-on of ours, one choice of
-  the browser's own: the security level (below)
-- installed in `%post` the way Mullvad documents it for Fedora: repo file from
-  `repository.mullvad.net/rpm/stable/mullvad.repo`, `dnf install mullvad-browser`.
-  Not installed = `BROWSEVM: MISSING mullvad-browser`
 - signing keys pinned (2026-12-07): a key is never trusted on first use. `pin_key`
   downloads the key file the vendor's repo file names (https only), `gpg --show-keys
   --with-colons`: every primary key in it must be one of the fingerprints in the
-  kickstart (`MULLVAD_FPRS`, `BRAVE_FPRS`), else nothing of that vendor is installed
+  kickstart (`BRAVE_FPRS`), else nothing of that vendor is installed
   (`BROWSEVM: KEY <vendor> MISMATCH: in the file: ...; not pinned: ...`). gpg's export of
   the pinned keys (not the downloaded file: what gpg did not read as a key, e.g. another
   key format, never reaches rpm's own parser) -> `/etc/pki/rpm-gpg/browsevm-<vendor>.asc`;
   every section of the repo file then has
   `gpgcheck=1` and `gpgkey=file://` that copy only (other key lines and continuation
   lines dropped): dnf checks the packages against it. A good build needs `BROWSEVM: key
-  mullvad pinned ok` and `... brave pinned ok`. Why: a compromised download server could
+  brave pinned ok`. Why: a compromised download server could
   otherwise ship its own key with its own packages (CWE-494). Fingerprints (checked by
   hand 2026-12-07):
-  - Mullvad `A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF`: Mullvad's code signing key
-    (mullvad.net "Verifying signatures"), the key dnf imports from
-    `repository.mullvad.net/rpm/mullvad-keyring.asc`
   - Brave `B2A3DCA350E67256740DF904DE4EC67BE4B0DCA0`,
     `47D32A74E9A9E013A4B4926C68D513D36A73CD96`,
     `DBF1A116C220B8C7164F98230686B78420038257` ("Brave Linux Release": what dnf imports
@@ -188,11 +173,8 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
     + `D8BAD4DE7EE17AF52A834B2D0BB75829C2D4E821` (Brave's 2018 key, expired 2025)
   - a vendor's new key = the build stops (the base stays): compare the new fingerprint
     with the vendor's page, add it to the kickstart
-- X11 on cage's Xwayland: the browser's own default (the Tor Project keeps Wayland off
-  in it); without Xwayland the kiosk script sets `MOZ_ENABLE_WAYLAND=1`
-- second browser: Brave (Chromium; fingerprint randomized per site and session instead
-  of one look for everybody: more sites work, where Mullvad Browser's protections or its
-  shared look break them). Installed the way Brave documents it for Fedora Atomic: repo
+- browser: Brave (Chromium; fingerprint randomized per site and session, Shields).
+  Installed the way Brave documents it for Fedora Atomic: repo
   file `brave-browser-rpm-release.s3.brave.com/brave-browser.repo` into
   `/etc/yum.repos.d`, `dnf install brave-browser`; key pinned the same way.
   Not installed = `BROWSEVM: MISSING brave-browser`
@@ -243,68 +225,16 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
   --disable-gpu --ozone-platform=x11 --user-data-dir=/home/web/.browsevm/brave` (Wayland
   without Xwayland), throwaway like the rest. Its sandbox: user namespaces (the setuid
   helper is useless under `NoNewPrivileges`)
-- which one: `browsevm-select.service` (root, before cage) reads the SMBIOS OEM string
-  `browsevm-browser mullvad|brave` (`/sys/firmware/dmi/entries/11-0/raw`, root only),
-  writes `/run/browsevm-browser` (0644, for the report) and `/run/browsevm-browser.env`
-  (`BROWSEVM_BROWSER=<name>`, read by systemd: cage unit `EnvironmentFile=`, the confined
-  kiosk user needs no read in /run); nothing / anything else = Mullvad
-- to expect: letterboxing (grey margins around the page), English for web pages asked
-  at first start, a site may break under its fingerprinting protection, a black screen
-  for up to a minute after the start (the browser's first start is headless, below).
-  Such a site: try it in Brave
-
-## Security level Safer
-- the browser's own security level (shield icon), the Tor Project's three levels:
-  Standard (shipped default), Safer (JavaScript off on non-HTTPS sites; JIT off, some
-  fonts and math symbols off, audio / video click to play, everywhere), Safest (also
-  JavaScript off on every site). browsevm: Safer at every start (Safest breaks most
-  sites)
-- NoScript (shipped) is what applies the level: it stays; its toolbar button stays
-  hidden (the Tor Project's default, tor-browser#41581). A site that breaks: Brave
-- Safer is a level the browser offers to all its users: who uses it looks like the others
-  at Safer (a smaller crowd than Standard; the attack surface is what counts here: random
-  links, JIT bugs are a common browser exploit path)
-- how: the kiosk runs the browser with a fixed profile (`--profile
-  /home/web/.browsevm/profile`, on the VM's throwaway disk like everything else) with a
-  `user.js` (root's, read-only for the browser):
-  ```
-  user_pref("browser.security_level.security_slider", 2);   // 4 Standard, 2 Safer, 1 Safest
-  user_pref("browser.security_level.security_custom", false);
-  ```
-- first start of every VM start is headless (`--headless about:blank`, closed with TERM
-  once `extensions.json` is written + 8 s, KILL after 20 s more): a level set before the
-  first start of a new profile was only applied after a restart (Tor forum: Tor Browser
-  12.0 `user.js` not respected on first start; tor-browser#44687 in 16.0a4 changelog:
-  security level needs a restart in a new profile). The window shows the second start
-- changing the level by hand in the VM needs the browser's restart (Privacy Guides 2025:
-  the slider is only fully applied after a restart): close the browser, cage starts it
-  again with the `user.js` level (Safer). So the level in the VM is always Safer
-- checked in every report run: `prefs.js` line `security_slider", 2` (below). The first
-  report runs (2026-11-14) also opened a local http test page: JavaScript blocked on the
-  first window of a new VM
-
-## Mullvad Browser Extension: permissions given in the image
-- shipped with the browser, on by default. Its proxy feature (Mullvad SOCKS proxy per site
-  or for the browser, only inside a Mullvad tunnel) needs optional permissions: `proxy`,
-  `tabs`, all sites (`<all_urls>`). Asked at first use, and every VM start is a new
-  profile: it would ask in every session
-- the image's profile holds `extension-preferences.json` (web, 0600):
-  ```
-  {"{d19a89b9-76c1-4a61-bcd4-49e8de916403}":{"permissions":["proxy","tabs"],"origins":["<all_urls>"]}}
-  ```
-  Firefox keeps granted optional permissions in the profile's `extension-store`; a new
-  profile takes them over once from this file (the older store's format). Firefox only
-  uses stored permissions the extension's manifest lists as optional (Mozilla bug
-  1766915). Mullvad Browser 16.0.1 reads this file in place (no `extension-store` was
-  made): proxy settings opened without a prompt (2026-11-14)
-- the build prints the shipped extensions (`distribution/extensions/*.xpi`, the file
-  name is the add-on ID); the report prints whether the file is still there
-- the extension then reaches `api.mullvad.net` (proxy list) and `am.i.mullvad.net`
-  (connection check) when its popup opens, like everywhere else
-- result lines `BROWSEVM:` (browser version, missing libraries, packages yes / no, SELinux,
-  zone, target, units, consoles, release) printed by the build from the serial log.
-  Missing libraries = `ldd` of `libxul.so` with `LD_LIBRARY_PATH` = its own directory
-  (the browser's own libraries are there; its start script sets the same path)
+- `browsevm-select.service` (root, before cage) writes `/run/browsevm-browser` (`brave`,
+  0644, for the report) and `/run/browsevm-browser.env` (`BROWSEVM_BROWSER=brave`, read by
+  systemd: cage unit `EnvironmentFile=`, the confined kiosk user needs no read in /run),
+  whatever the domain's OEM string `browsevm-browser <name>` says (an older domain file
+  with `mullvad` starts Brave too); it reads the OEM strings
+  (`/sys/firmware/dmi/entries/11-0/raw`, root only) for the report's probes (below)
+- to expect: a site may break under Shields aggressive; JavaScript is slower (no JIT)
+- result lines `BROWSEVM:` (Brave's version, key, packages yes / no, SELinux, zone,
+  target, units, consoles, release) printed by the build from the serial log.
+  `pkg mullvad-browser no`: the old browser is not in the image
 - base image: `/var/lib/libvirt/images/browsevm-base.qcow2`, root 0600, never booted
   for browsing
 
@@ -313,8 +243,8 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 sudo rpm-ostree install virt-viewer && systemctl reboot   # remote-viewer, once
 sudo DAILY_USER=<daily user> browsevm/browsevm.sh install # again after a change; VM off
 ```
-Daily user: app grid `browsevm Mullvad` / `browsevm Brave` (or `browsevm [mullvad|brave]`
-in a terminal). Window closed = VM stopped.
+Daily user: app grid `browsevm Brave` (or `browsevm` in a terminal). Window closed = VM
+stopped.
 - domain `browsevm` (`browsevm/domain.xml`, filled in by install as
   `/etc/browsevm/domain.xml`): 4 GiB, 2 vCPU, host-passthrough CPU (below), virtio disk +
   net, virtio-gpu 1920x1080 (no GL), virtio tablet (pointer without an agent), ich9 sound with
@@ -322,8 +252,8 @@ in a terminal). Window closed = VM stopped.
   (no USB, so no redirection), `<memballoon model='none'/>`, no serial console, no
   channels (vdagent, guest agent), no shares. SPICE: `<clipboard copypaste='no'/>`,
   `<filetransfer enable='no'/>`, image compression off (local socket). `<sysinfo
-  type='smbios'><oemStrings><entry>browsevm-browser mullvad</entry>` + `<os><smbios
-  mode='sysinfo'/>`: the browser of this start
+  type='smbios'><oemStrings><entry>browsevm-browser brave</entry>` + `<os><smbios
+  mode='sysinfo'/>`: the browser of this start (OEM strings: the report's probes too)
 - transient (2026-12-07): libvirt keeps no definition of the VM. Every start is `virsh
   create` of `/etc/browsevm/domain.xml` with the browser's OEM entry set; the domain is gone
   after the stop. Before, every start re-defined `/etc/libvirt/qemu/browsevm.xml` to set
@@ -352,8 +282,7 @@ in a terminal). Window closed = VM stopped.
 - CPU `host-passthrough` (decision 2026-11-17): QEMU's recommended mode when a VM is never
   live-migrated. The guest gets the host CPU's mitigation flags (`spec-ctrl`, `md-clear`,
   `ssbd`, ...) and its kernel uses them: it runs hostile code. Fingerprint: no web API
-  gives the CPU model; the core count is a fixed value in Mullvad Browser and randomized
-  per site and session in Brave. Code that escaped the browser can read the model in the
+  gives the CPU model; Brave randomizes the core count per site and session. Code that escaped the browser can read the model in the
   guest (`/proc/cpuinfo`): a CPU type, not this laptop. `host-model` not tested: no gain
   here
 - disk: `/var/lib/libvirt/browsevm-run/browsevm-run.qcow2`, a qcow2 overlay with the
@@ -367,10 +296,9 @@ in a terminal). Window closed = VM stopped.
   the base is the domain's disk there, so it kept the VM's read-write label
   (`svirt_image_t` + the VM's MCS pair, owner `qemu`) while the VM ran and after it
   stopped: a taken-over QEMU process could have changed the base for every later start
-- `browsevm@.service` (instances `browsevm@mullvad`, `browsevm@brave`; oneshot,
+- `browsevm@.service` (instance `browsevm@brave`; oneshot,
   `RemainAfterExit`, never enabled) runs `/usr/local/sbin/browsevm-ctl` as root. start
-  `<browser>`: refused while a build holds the lock or the VM runs with the other
-  browser; the domain file opened once and checked through that fd (regular, root's, not
+  `<browser>` (`brave` only): refused while a build holds the lock or the VM runs; the domain file opened once and checked through that fd (regular, root's, not
   writable by group / others), the browser into its OEM entry (`sed`), tmpfs + new
   overlay, network `browse` up if off, `/run/browsevm`, `virsh create --validate`, socket
   handed over. stop: `virsh shutdown`, destroy after 20 s (the transient domain is gone),
@@ -389,13 +317,13 @@ in a terminal). Window closed = VM stopped.
   pair) cannot. Who connects owns the VM's screen and keyboard, nothing on the host. No
   TCP listener, no password needed
 - polkit rule `/etc/polkit-1/rules.d/60-browsevm.rules`: the daily user may `start`
-  `browsevm@mullvad.service` / `browsevm@brave.service` from a local active session and
+  `browsevm@brave.service` from a local active session and
   `stop` them from anywhere (logout,
   session closing; `org.freedesktop.systemd1.manage-units`, `action.lookup("unit")`,
   `("verb")`). No other unit, no restart / enable, no libvirt group (= root-equivalent). The user name
   comes from `DAILY_USER` at install (`/etc/browsevm/view-user`), not from the repo
-- `/usr/local/bin/browsevm [mullvad|brave]` (desktop entries `browsevm Mullvad`,
-  `browsevm Brave`): `systemctl start browsevm@<browser>`, then `/usr/bin/remote-viewer
+- `/usr/local/bin/browsevm [brave]` (desktop entry `browsevm Brave`): `systemctl start
+  browsevm@brave`, then `/usr/bin/remote-viewer
   --title "browsevm <browser>" --spice-disable-usbredir
   spice+unix:///run/browsevm/spice.sock` (through the relay and the sandbox below), then
   `systemctl stop` when the window closes. One window at a time (lock). A VM left
@@ -411,7 +339,8 @@ in a terminal). Window closed = VM stopped.
   active, the launcher opens the viewer again on the same VM (up to 5 times in 2 min).
   Not `GDK_BACKEND=x11`: on Xwayland other X11 clients could read what is typed into the
   VM
-- install removes an old `browsevm.service` (before 2026-11-15: one browser)
+- install removes an old `browsevm.service` (before 2026-11-15: one browser) and the old
+  launcher `browsevm.desktop` (`browsevm Mullvad`, before 2026-12-11)
 - the guest's size is fixed (1920x1080, no agent to resize it): the viewer scales it
 - links: typed in the VM. No way to hand one over from the host (no clipboard, by design)
 - GNOME asks once "Allow inhibiting shortcuts" for Remote Viewer: Allow = Alt+Tab, Super
@@ -536,8 +465,8 @@ devices inside the sound server, outside any sandbox. Sound itself stays (decide
   a domain with `<seclabel type='none'/>` is refused
 
 ## SELinux (guest): the kiosk as a confined user (2026-11-17)
-- user `web` mapped to `user_u` in `%post` (`usermod -Z user_u web`): cage, Xwayland, both
-  browsers, PipeWire, the user's systemd run as `user_u:user_r:user_t` (dbus-broker:
+- user `web` mapped to `user_u` in `%post` (`usermod -Z user_u web`): cage, Xwayland, Brave,
+  PipeWire, the user's systemd run as `user_u:user_r:user_t` (dbus-broker:
   `user_dbusd_t`). Before: `unconfined_service_t` (the unit's domain)
 - user_t: no su / sudo / setuid gain (with `NoNewPrivileges` on top), no admin rights,
   own home + tmp only, no access to system files a service domain may touch
@@ -546,8 +475,8 @@ devices inside the sound server, outside any sandbox. Sound itself stays (decide
   `user_u_default_contexts` maps `system_r:init_t:s0` to `user_r:user_t:s0`; `init.te`
   `userdom_transition_login_userdomain(init_t)` +
   `userdom_nnp_transition_login_userdomain(init_t)`: the transition is allowed under
-  `NoNewPrivileges`; `allow login_userdomain self:user_namespace create` (both browsers'
-  sandboxes)
+  `NoNewPrivileges`; `allow login_userdomain self:user_namespace create` (Brave's
+  sandbox)
 - the tty: pam_selinux relabels tty1 `user_tty_device_t` for the session (back at close,
   like login). With `nottys` (as systemd-user) cage was refused its tty
   (`user_t -> tty_device_t {read write}`) and exited at once (trial 1)
@@ -568,8 +497,7 @@ devices inside the sound server, outside any sandbox. Sound itself stays (decide
 
 ## Looking inside (report)
 ```
-sudo browsevm/browsevm.sh report            # VM off; Mullvad Browser; about 3 min
-sudo browsevm/browsevm.sh report brave      # the same with Brave
+sudo browsevm/browsevm.sh report            # VM off; Brave; about 3 min
 ```
 - nobody can log in to the VM. The image's `browsevm-report.service` (after
   `browsevm-select`) writes the kiosk's state to the first serial port once the browser's
@@ -577,9 +505,6 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
   `BROWSER <name>`, cage unit + its journal, SELinux label and no_new_privs of cage / the
   browser, X11 or Wayland, sessions, consoles, AVC denials, the browser's own section,
   network, sound cards, errors, versions
-- Mullvad Browser: seconds of the headless first start (ended by TERM / KILL), its
-  command line (`--profile`), `prefs.js` lines `security_level`, whether
-  `extension-preferences.json` is there
 - Brave: its command line, number of policy keys, the JIT / optimizer / telemetry /
   download / restore lines of the policy file, `BRAVE-PROFILE present` (its data
   directory was made); `start page: ...`; `ADBLOCK-BAKED <n> lists in the image, built
@@ -648,9 +573,6 @@ Admin, VM off. One report run with probes, then one normal start:
   `ok` again after the connect. hostfw `fwd_vm_new` grows with the VM's flows
 - sectop: the firewall screen shows the VM's flows (`fwd_vm_new` lines from the browse
   /24, the counter card); looked at by hand during a session
-- security level: `security_slider", 2` in `prefs.js` (2026-11-14 also: the http test
-  page stayed green on the first window)
-- Mullvad extension: in a session its proxy settings open without a permission prompt
 - Brave: `BROWSER brave`, `BRAVE-PROFILE present`, policy lines JIT / optimizer 2,
   telemetry false; screenshot = Brave's new tab page
 
@@ -666,15 +588,16 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 - nothing in the VM updates itself (every start is the base again): a new base is the
   update. `update` = `build --force` from the newest kept
   `Fedora-Everything-netinst-x86_64-<release>-*.iso` in `/var/lib/libvirt/images`
-  (installer only; packages, both browsers and their keys from the network: always the
-  newest), in a subshell, then: good (rc 0, `post done`, both browser lines, neither
-  browser older than in the base before) = the new image renamed onto the base, the
+  (installer only; packages, Brave and its keys from the network: always the
+  newest), in a subshell, then: good (rc 0, `post done`, Brave's line, Brave not older
+  than in the base before) = the new image renamed onto the base, the
   base before deleted, `base.info` written, versions before / now printed; not good =
   the new image deleted, the base not touched
 - older than before = not good: a repository or mirror serving an old version that is
   still signed (a downgrade / freeze attack) would otherwise put a browser with known
   holes back. Compared as rpm compares versions (`rpmvercmp`, `~` / `^`), without the
-  epoch (`rpm -q` in `base.info` has none; neither repository sets one)
+  epoch (`rpm -q` in `base.info` has none; Brave's repository sets none). A `base.info`
+  of before 2026-12-11 also lists Mullvad Browser: that line is ignored
 - how fast a fixed browser reaches the VM: at the next check (10 min after a boot,
   else within 6 h + up to 5 min random delay), never while the VM runs (`update` skips
   a VM in use and leaves `/run/browsevm-update-pending`; `browsevm@.service`
@@ -686,14 +609,14 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 - `--if-newer` (with `--if-older`): a base younger than N days is still rebuilt when a
   repository has a newer browser. `browsevm-version.py newest` reads, for each browser,
   what dnf reads: the repo file (the kickstart's URL), `repodata/repomd.xml`, the primary
-  list (its sha256 from `repomd.xml` checked; gzip, xz, bz2 or zstd: Mullvad's is zstd,
-  read with Python 3.14's `compression.zstd`); https only, redirects too; size limits
+  list (its sha256 from `repomd.xml` checked; gzip, xz, bz2 or zstd, the last with
+  Python 3.14's `compression.zstd`); https only, redirects too; size limits
   (64 MiB download, 512 MiB unpacked). About 1-3 MB per check through the tunnel. It runs as
   nobody (`setpriv`: no capabilities, no new privileges, no groups, empty environment;
   the program on stdin, so no file access). The answer only decides when to build: a
   wrong "newer" costs one build, a wrong "same" waits for the 7 days; signatures are
   checked by dnf inside the build as before. A failed check (network, metadata) warns,
-  nothing else. The browsers' updates reach the VM within hours instead of a week
+  nothing else. Brave's updates reach the VM within hours instead of a week
 - `browsevm-update.timer`: `OnBootSec=10min`, `OnUnitActiveSec=6h` (time asleep does not
   count), `OnCalendar=*-*-* 00/6:00:00` (a slot passed while asleep runs at the wake),
   `RandomizedDelaySec=5min`: a laptop on for a few hours at a time is checked at each
@@ -716,13 +639,14 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   to the host (svirt, seccomp, no nested VMX / PMU / vhost / shared pages, pinned to cores
   without an SMT sibling: less, not nothing); the VM's exit address is the host's VPN
   exit; a browser fix reaches the VM at the next daily run (Updates); Brave's filter lists
-  and both browsers come from their vendors' servers (signatures checked, keys pinned);
+  and Brave come from Brave's servers (signatures checked, keys pinned);
   the build runs Brave once without its sandbox (headless, on a local page of ours, to
   fetch the lists)
 
 ## Steps
 1. network: `browse`, firewalld zone + policies, hostfw `if_vm_iso`, kvmlan (done)
-2. base image: unattended Fedora minimal install (kickstart), cage + Mullvad Browser (done)
+2. base image: unattended Fedora minimal install (kickstart), cage + Mullvad Browser (done;
+   removed 2026-12-11)
 3. domain XML (overlay disk, removed devices, sound), unit, polkit rule, desktop file
    (done)
 4. checks: `ps -Z` (svirt_t + MCS), overlay gone after shutdown, no clipboard, sectop flows,
@@ -737,3 +661,6 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
    image: guest kernel settings, pinned vendor keys, crash limit, no downloads, no exec
    from home / tmp, Brave's extra filter lists, renderer checks; viewer's restricted
    sound socket
+9. Brave's lists baked into the image (2026-12-10); the update holds the build lock,
+   checks 10 min after boot and every 6 h; Mullvad Browser removed, Brave the only
+   browser (2026-12-11)

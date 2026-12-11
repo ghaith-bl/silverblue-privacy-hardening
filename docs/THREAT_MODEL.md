@@ -121,7 +121,7 @@ studying, testing and adding, and this page changes with it.
 | the admin password | root locked; admin only on the text console, never typed in the desktop; its shell files locked, so a script I run as the admin cannot plant an alias or a PATH entry for the next sudo (14 tries refused, 2026-11-19); a process it leaves running: open (below) |
 | browser sessions, cookies, saved logins | profiles per use, hardened policies; random links only in browsevm |
 | network identity: real IP, DNS queries, VPN account and keys | VPN lockdown mode + hostfw, DNS only in the tunnel, VPN control for one group only |
-| identifiers: MAC, hostname, DHCP ids, IPv6 addresses, browser fingerprint | netprivacy (random MAC, generic hostname, ids from the random MAC), IPv6 off on Wi-Fi / cable profiles (a new one on its first connect), Mullvad Browser / Tor Browser |
+| identifiers: MAC, hostname, DHCP ids, IPv6 addresses, browser fingerprint | netprivacy (random MAC, generic hostname, ids from the random MAC), IPv6 off on Wi-Fi / cable profiles (a new one on its first connect), Brave's per-site fingerprint randomization (browsevm), Tor Browser |
 | GitHub / SSH keys | in the daily home (0700) |
 | logs (journal, audit) | detection, and at the same time a record of my activity (a G1 cost) |
 
@@ -167,16 +167,15 @@ Tor, Qubes and Tails list the same kind of limits.
 - network: VPN (sites do not see my real IP, the ISP does not see where I go), DNS only
   through the tunnel, a random MAC per network, no hostname or stable DHCP ids, IPv6 off
   on Wi-Fi / cable profiles, NTS time through the tunnel
-- browser: fingerprint resistance (Mullvad Browser, Tor Browser), separate profiles per
-  identity, browsevm for unknown links
+- browser: fingerprint resistance (Brave's per-site randomization in browsevm, Tor
+  Browser), separate profiles per identity, browsevm for unknown links
 - device: microphone off (WirePlumber; a session program can still open
   the capture device), no camera,
   location service off and masked
 - account / behavior: an anonymous VPN account; logging in to an account links sessions
   whatever the network does (my practice, not something a config can enforce)
 - limits: a VPN moves trust to the provider (pseudonymity, not anonymity); the strongest
-  unlinkability here is Tor Browser; browsevm uses the host's VPN exit unless the Mullvad
-  extension's proxy is on; an observer of both ends of a connection can correlate timing
+  unlinkability here is Tor Browser; browsevm uses the host's VPN exit; an observer of both ends of a connection can correlate timing
   (Tor's own design papers say Tor does not defend against this)
 
 ### Risks I accept, and why (state 2026-12-03)
@@ -209,9 +208,7 @@ Tor, Qubes and Tails list the same kind of limits.
 - time: the clock audit rule leaves out chronyd (it adjusts the clock all the time); NTS
   needs a roughly right clock: far off = set by hand from a trusted device
   ([rollback.md](rollback.md), "Clock far off"), not `nocerttimecheck`
-- browsevm: Mullvad Browser with the Mullvad extension's proxy on exits from another
-  Mullvad server than the host (Mullvad itself sees both); Brave, or the proxy off: the
-  host's VPN exit. Tor Browser in browsevm: planned
+- browsevm: the host's VPN exit (Brave, the only browser in it since 2026-12-11)
 - Thunderbolt: one USB-C port is Thunderbolt 4 / USB4 (Alder Lake-P). Security level
   `user`, DMA protection by the IOMMU on (`iommu_dma_protection` 1), firmware pre-boot
   DMA protection on (fwupd HSI `PrebootDma`); no device ever approved (`bootacl 0/0`,
