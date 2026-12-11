@@ -329,6 +329,7 @@ stopped.
   `systemctl stop` when the window closes. One window at a time (lock). A VM left
   running without a window (logout, crash of the viewer) is stopped first: every window
   is a new clean VM. While the base is rebuilt (build lock taken): a note, no start.
+  An old image (Updates, "the launcher warns"): a note, the start goes on.
   Wayland only: no Wayland session = refused; the viewer gets `GDK_BACKEND=wayland` and
   no `DISPLAY`
 - viewer crash on Wayland: GTK 3 ends a client with `_exit(1)` when its socket to GNOME
@@ -584,6 +585,7 @@ sudo browsevm/browsevm.sh update --if-older 7 --if-newer   # ... or a browser is
 sudo browsevm/browsevm.sh newest                 # repositories' newest vs the base
 journalctl -u browsevm-update.service            # what the last runs did
 cat /var/lib/browsevm/base.info                  # date + browser versions of the base
+cat /var/lib/browsevm/check.info                 # the last version check
 ```
 - nothing in the VM updates itself (every start is the base again): a new base is the
   update. `update` = `build --force` from the newest kept
@@ -624,6 +626,15 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   `TimeoutStartSec=3h`) runs `/usr/local/lib/browsevm/browsevm.sh update --if-older 7
   --if-newer`: the root-owned copy that `install` puts there (with the kickstart and
   `browsevm-version.py`), never the repo in a home. Enabled by `install`; off: `sudo systemctl disable --now browsevm-update.timer`
+- the launcher warns (2026-12-11, audit L3): every version check (`update --if-newer`,
+  `newest`) writes `/var/lib/browsevm/check.info` (root, 0644, one rename): `checked
+  <epoch> same|newer|failed`, `last-ok <epoch>` (the last check that worked) and the
+  check's line per browser, kept only in the expected shape (`brave-browser: base <v>,
+  repository <v>: newer|same`: the version text comes from a repository's metadata).
+  Before a start the launcher reads it and `base.info` and shows a note (desktop
+  notification, the start goes on) when the base is 8 days old or more, when a check
+  after the base's build found a newer Brave (a rebuild that failed or has not run), or
+  when no check worked for 2 days (network). A fresh base and a good check: no note
 - Mullvad settings are not touched: the build runs with DAITA / multihop on (slower; under
   `BROWSEVM_MIN_KBPS` it stops before anything is replaced and the next check tries again)
 - a new Fedora release: put its netinst ISO into `/var/lib/libvirt/images`, set
@@ -638,7 +649,8 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 - limits of the 2026-12-07 escape review: the guest kernel and QEMU stay the attack path
   to the host (svirt, seccomp, no nested VMX / PMU / vhost / shared pages, pinned to cores
   without an SMT sibling: less, not nothing); the VM's exit address is the host's VPN
-  exit; a browser fix reaches the VM at the next daily run (Updates); Brave's filter lists
+  exit; a browser fix reaches the VM at the next check (within 6 h, Updates; the launcher
+  notes an image that missed one); Brave's filter lists
   and Brave come from Brave's servers (signatures checked, keys pinned);
   the build runs Brave once without its sandbox (headless, on a local page of ours, to
   fetch the lists)
@@ -664,3 +676,5 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
 9. Brave's lists baked into the image (2026-12-10); the update holds the build lock,
    checks 10 min after boot and every 6 h; Mullvad Browser removed, Brave the only
    browser (2026-12-11)
+10. the launcher notes an old image: base 8 days old, a newer Brave not built yet, no
+    version check for 2 days (2026-12-11)

@@ -117,6 +117,8 @@ sudo rpm-ostree kargs --delete=intel_iommu=on --delete=iommu.passthrough=0   # I
                                                  # amd_iommu=force_isolation); IOMMU=no first
 sudo rpm-ostree kargs --delete=efi=disable_early_pci_dma   # EARLY_PCI_DMA_OFF=no first; boot
                                                  # fails with it: previous entry in GRUB first
+sudo tools/ia32.sh on                            # 32-bit programs back (Steam), then reboot;
+                                                 # for good: IA32_EMULATION=on first
 sudo rm /etc/audit/rules.d/70-io-uring.rules     # loads at the next boot (rules.d is what
                                                  # audit-rules.service builds and loads; while
                                                  # locked, augenrules changes nothing)

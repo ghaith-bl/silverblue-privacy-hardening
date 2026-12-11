@@ -273,8 +273,9 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   it would not stop someone with repeated access: `/boot` is not encrypted, the entries
   can be edited offline (THREAT_MODEL.md)
 - Source of the kargs ideas: secureblue default kargs (compared 2026-10-30), minus what
-  the Fedora kernel config already does. Not taken: `ia32_emulation=0` (Steam),
-  `nosmt` (half the cores), `vsyscall=none` (kernel already xonly). `module.sig_enforce`
+  the Fedora kernel config already does. Not taken: `nosmt` (half the cores),
+  `vsyscall=none` (kernel already xonly). `ia32_emulation` first left out (Steam), taken
+  2026-12-11 with a switch: see below. `module.sig_enforce`
   first left out (lockdown integrity does it), taken 2026-11-16: see below.
 - `init_on_free=1 iommu.strict=1` (kargs, 2026-11-07, after a trial from 2026-11-03):
   freed pages zeroed at once; IOTLB flushed on every DMA unmap (no lazy window).
@@ -329,6 +330,16 @@ Most FAIL rows are Fedora build options (signed Fedora kernel, not changed here)
   first boot check: boot, LUKS unlock, USB keyboard at GDM, Wi-Fi, NVMe. Fails: previous
   entry in GRUB, then
   `EARLY_PCI_DMA_OFF=no` and `rpm-ostree kargs --delete=efi=disable_early_pci_dma`.
+- `ia32_emulation=off` (kargs, 2026-12-11, `IA32_EMULATION=off`; boot parameter since
+  Linux 6.7, Documentation/admin-guide/kernel-parameters.txt): the kernel loads no
+  32-bit program ("Exec format error", once in the kernel log "32-bit emulation
+  disabled") and has no 32-bit system call entry (int 0x80, sysenter) for any process,
+  so the compat code (a source of kernel bugs) is out of reach, from a sandboxed browser
+  too. Only Steam needs 32-bit here (its client and many games): `sudo tools/ia32.sh on`
+  and a reboot before playing, `sudo tools/ia32.sh off` and a reboot after (a run of the
+  kargs section turns it off too). sectop's posture row `ia32-off` warns while it is
+  on. The audit rules with `arch=b32` stay (they load either way and match nothing while
+  it is off). Check: `sudo tools/ia32.sh status` (runs a 96-byte 32-bit program).
 
 Not taken:
 
@@ -338,7 +349,6 @@ Not taken:
 | `user.max_user_namespaces = 0` | Flatpak (bwrap), rootless Podman / kind, Brave's sandbox, glycin image loaders and systemd services with `PrivateUsers=` use them (12 processes, 5 namespaces on 2026-11-15) |
 | `kernel.modules_disabled = 1` | flash drives and libvirt load modules after boot |
 | `mitigations=auto,nosmt`, `nosmt` | half the threads of the P-cores |
-| `ia32_emulation=0` | Steam client and many games are 32-bit |
 | `vsyscall=none` | kernel default `xonly` already; old binaries / games, later |
 | `pti=on` | auto mode turns it on where the CPU needs it; check `/sys/devices/system/cpu/vulnerabilities/meltdown` |
 | `lockdown=confidentiality` | now `integrity` (Secure Boot); confidentiality also blocks kernel memory reads by tracing / eBPF tools: decide with sectop's monitoring plans |
