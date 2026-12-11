@@ -207,8 +207,9 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 - Brave's extra filter lists (2026-12-07): five lists of Brave's own catalog on top of
   Shields aggressive: annoyances (uBO + Fanboy), tracking URLs (AdGuard), Arabic sites
   (Liste AR), social media (Fanboy), newsletter popups. No extension and no list URL of
-  ours: Brave fetches them as its own components (like the default lists), through the
-  tunnel at each start (every start = a fresh data directory). No enterprise policy
+  ours: Brave fetches them as its own components (like the default lists); the image
+  has them baked in (below), Brave checks for newer ones through the tunnel at each
+  start (every start = the image's data directory, fresh). No enterprise policy
   exists for them: `%post` writes `Local State` into the kiosk's data directory with
   `brave.ad_block.regional_filters` = `{<list uuid>: {"enabled": true}}` (pref name from
   brave-core `prefs::kAdBlockRegionalFilters`, UUIDs from brave/adblock-resources
@@ -216,8 +217,25 @@ BROWSEVM_FEDORA=44 sudo -E browsevm/browsevm.sh build   # other release
 - when the lists are there: Brave starts its ad-block service at the first web page
   (brave-core `ad_block_service()` is made on first use, not at startup), then fetches
   the list catalog, then the lists (default ones included), one download after the
-  other. Every start has a fresh data directory: the first pages of a start may load
-  before the lists are in (the report shows when each came: `after <n> s`)
+  other: admin 126 measured the default list 240 s after Brave's start, the extra lists
+  250 s. Every start begins from the image, so without more about 4 minutes of every
+  session had no lists
+- the lists baked into the image (2026-12-10): `%post` runs Brave once, headless as
+  `web`, on a page of its own (`http://127.0.0.1:8417/`, python3's `http.server` on a
+  temp dir: nothing from the web is rendered) until the 8 lists the report checks are
+  in and no other list came for two more steps (at most 600 s); then the newest version
+  directory of every list of Brave's catalog that is in goes into the kiosk's data
+  directory, the rest of that run is deleted. Chromium's component installer takes the
+  highest version directory with a manifest it finds there (`component_installer.cc`
+  `SelectComponentVersion`; Brave's `VerifyInstallation` accepts it), so Brave loads
+  the lists from disk at its first page and still checks for newer ones (at most 7
+  days old: the base is rebuilt weekly). The files were checked by Chromium on download
+  (CRX signature, Brave's key hash per list). `--no-sandbox` for this one run only: the
+  install chroot allows no user namespaces (`unshare(2)`: EPERM in a chroot), and the
+  page is ours. Build line `brave lists baked: <n> components, checked ones <n> of 8
+  (<s> s)`; a failed bake does not stop the build (the lists then come at run time, as
+  before). The list: `/usr/local/share/browsevm/brave-lists-baked` (`<component id>
+  <version>` per list); the build takes about 5 minutes longer
 - Brave in the kiosk: `brave-browser --no-first-run --no-default-browser-check
   --disable-gpu --ozone-platform=x11 --user-data-dir=/home/web/.browsevm/brave` (Wayland
   without Xwayland), throwaway like the rest. Its sandbox: user namespaces (the setuid
@@ -561,8 +579,10 @@ sudo browsevm/browsevm.sh report brave      # the same with Brave
   `extension-preferences.json` is there
 - Brave: its command line, number of policy keys, the JIT / optimizer / telemetry /
   download / restore lines of the policy file, `BRAVE-PROFILE present` (its data
-  directory was made); `start page: ...`; `ADBLOCK <list> enabled
-  true|false|missing|always component <version>|none after <n>|- s` for the list
+  directory was made); `start page: ...`; `ADBLOCK-BAKED <n> lists in the image, built
+  <date>`; `ADBLOCK-FIRST-CHECK <n> s after Brave's start`; `ADBLOCK <list> enabled
+  true|false|missing|always component <version>|none after <n>|- s baked <version>|-`
+  (baked lists: `after` = the first check) for the list
   catalog, the resources, the default list and each extra list (an installed version =
   a version directory with its manifest.json: Chromium makes the component's directory
   already when it registers it; a report run with probes waits up to 240 s for them,
@@ -688,7 +708,9 @@ cat /var/lib/browsevm/base.info                  # date + browser versions of th
   to the host (svirt, seccomp, no nested VMX / PMU / vhost / shared pages, pinned to cores
   without an SMT sibling: less, not nothing); the VM's exit address is the host's VPN
   exit; a browser fix reaches the VM at the next daily run (Updates); Brave's filter lists
-  and both browsers come from their vendors' servers (signatures checked, keys pinned)
+  and both browsers come from their vendors' servers (signatures checked, keys pinned);
+  the build runs Brave once without its sandbox (headless, on a local page of ours, to
+  fetch the lists)
 
 ## Steps
 1. network: `browse`, firewalld zone + policies, hostfw `if_vm_iso`, kvmlan (done)

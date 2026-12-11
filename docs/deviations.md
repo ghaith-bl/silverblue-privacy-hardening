@@ -168,7 +168,8 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
     (the browser's default). Brave as the second browser (a site that breaks in Mullvad
     Browser): managed policies, JIT / V8 optimizers off (its "Safer"), no extension,
     nothing sent by itself, no downloads, five extra filter lists of Brave's own catalog
-    (Local State, fetched as Brave components)
+    (Local State, fetched as Brave components; all lists baked into the image at build
+    time by one headless Brave run without its sandbox on a local page)
   - both vendors' signing keys pinned by fingerprint in the kickstart (a new key = the
     build stops until it is checked and added by hand)
   - guest kernel hardened like the host (KSPP kernel arguments, sysctl file, no IPv6);
