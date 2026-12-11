@@ -3,9 +3,9 @@
 # browsevm - open the throwaway browsing VM in a window (docs/browsevm.md)
 #
 # Installed as /usr/local/bin/browsevm by "browsevm.sh install"; run by the daily user
-# (desktop entries "browsevm Mullvad", "browsevm Brave"), never as root.
+# (desktop entry "browsevm Brave"), never as root.
 #
-#   browsevm [mullvad|brave]     (default mullvad)
+#   browsevm [brave]     (Brave, the only browser since 2026-12-11)
 #
 # - starts browsevm@<browser>.service (the polkit rule lets this user start / stop those
 #   units and nothing else), opens the VM's SPICE socket with remote-viewer
@@ -26,7 +26,7 @@
 #
 set -uo pipefail
 
-BROWSER=${1:-mullvad}
+BROWSER=${1:-brave}
 SOCK=/run/browsevm/spice.sock
 BUILD_LOCK=/run/browsevm-build.lock   # held while the base image is rebuilt
 RELAY_PY=/usr/local/lib/browsevm/browsevm-wlrelay.py
@@ -48,8 +48,8 @@ log() { logger -t browsevm -- "$*" 2>/dev/null || true; }
 
 [[ $EUID -ne 0 ]] || { echo "browsevm: run as the daily user, not root" >&2; exit 2; }
 case $BROWSER in
-  mullvad|brave) ;;
-  *) echo "usage: browsevm [mullvad|brave]" >&2; exit 2 ;;
+  brave) ;;
+  *) echo "usage: browsevm [brave]" >&2; exit 2 ;;
 esac
 [[ $RELAY == [01] && $SANDBOX == [01] ]] ||
   { echo "browsevm: BROWSEVM_RELAY / BROWSEVM_SANDBOX take 0 or 1" >&2; exit 2; }
@@ -91,14 +91,14 @@ trap finish EXIT
 trap 'exit 143' INT TERM HUP
 
 if [[ -e $BUILD_LOCK ]] && exec 7< "$BUILD_LOCK" && ! flock -n -s 7; then
-  note "the VM's image is being rebuilt (weekly update): try again in about 15 min"; exit 1
+  note "the VM's image is being rebuilt (update): try again in about 25 min"; exit 1
 fi
 exec 7<&-
-for u in browsevm@mullvad.service browsevm@brave.service; do
-  if systemctl is-active --quiet "$u"; then
-    systemctl stop "$u" || { note "an old VM is running and could not be stopped"; exit 1; }
-  fi
-done
+# a VM left running without a window (logout, a viewer crash): stopped first, so every
+# window is a new clean VM
+if systemctl is-active --quiet "$UNIT"; then
+  systemctl stop "$UNIT" || { note "an old VM is running and could not be stopped"; exit 1; }
+fi
 started=1
 systemctl start "$UNIT" || { note "could not start $UNIT (journalctl -u $UNIT)"; exit 1; }
 [[ -S $SOCK && -w $SOCK ]] || { note "no access to $SOCK"; exit 1; }

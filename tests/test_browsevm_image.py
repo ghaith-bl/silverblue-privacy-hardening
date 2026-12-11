@@ -164,14 +164,16 @@ class PinKey(unittest.TestCase):
 
 class ImageFiles(unittest.TestCase):
     def test_fingerprints(self):
-        mv, br = var('MULLVAD_FPRS'), var('BRAVE_FPRS')
-        for f in mv + br:
+        br = var('BRAVE_FPRS')
+        for f in br:
             self.assertRegex(f, r'^[0-9A-F]{40}$')
-        # mullvad.net "Verifying signatures"
-        self.assertEqual(mv, ['A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF'])
         self.assertEqual(len(set(br)), 4)
-        self.assertIn('pin_key mullvad "$repo" "$MULLVAD_FPRS"', POST)
         self.assertIn('pin_key brave "$repo" "$BRAVE_FPRS"', POST)
+        # Mullvad Browser left the image (2026-12-11): no key, no repository, no install
+        self.assertNotIn('MULLVAD_FPRS', KSTEXT)
+        self.assertNotIn('pin_key mullvad', POST)
+        self.assertNotIn('repository.mullvad.net', KSTEXT)
+        self.assertNotIn('install mullvad-browser', POST)
         self.assertNotIn("grep -q '^gpgkey *= *https://'", POST)
 
     def test_gnupg_in_packages(self):
@@ -326,8 +328,8 @@ class ImageFiles(unittest.TestCase):
         got = self.run_select(['browsevm-browser brave'], stale=True)
         self.assertEqual(got['browsevm-browser'], 'brave\n')
         self.assertNotIn('browsevm-start-url', got)
-        got = self.run_select(['something else'])
-        self.assertEqual(got['browsevm-browser'], 'mullvad\n')
+        got = self.run_select(['browsevm-browser mullvad'])               # an old domain file
+        self.assertEqual(got['browsevm-browser'], 'brave\n')
         self.assertNotIn('browsevm-start-url', got)
 
     def test_kiosk_passes_the_start_page_to_brave_only(self):
@@ -609,8 +611,7 @@ class BakeLists(unittest.TestCase):
 
 class BuildGood(unittest.TestCase):
     LINES = ['BROWSEVM: selinux module browsevm_map installed',
-             'BROWSEVM: key mullvad pinned ok: X', 'BROWSEVM: key brave pinned ok: Y',
-             'BROWSEVM: browser mullvad-browser-15.0-1.x86_64',
+             'BROWSEVM: key brave pinned ok: Y',
              'BROWSEVM: browser brave-browser-1.100.62-1.x86_64', 'BROWSEVM: post done']
 
     def good(self, lines):
@@ -633,6 +634,66 @@ class BuildGood(unittest.TestCase):
         lines = [l for l in self.LINES if 'key brave' not in l]
         lines.append('BROWSEVM: KEY brave MISMATCH: in the file: A; not pinned: A')
         self.assertEqual(self.good(lines), 1)
+
+
+class BraveOnly(unittest.TestCase):
+    """Mullvad Browser left the image (2026-12-11): Brave is the only browser everywhere."""
+
+    def read(self, name):
+        with open(os.path.join(ROOT, 'browsevm', name), encoding='ascii') as f:
+            return f.read()
+
+    def test_kiosk_starts_brave_only(self):
+        k = heredoc('KIOSK')
+        self.assertNotIn('mullvad', k.lower())
+        self.assertIn('brave-browser ', k)
+        self.assertNotIn('MOZ_', k)
+
+    def test_report_mentions_the_vpn_check_only(self):
+        r = heredoc('REPORT')
+        left = re.sub(r'am\.i\.mullvad\.net|mullvad-check|Mullvad disconnect', '', r)
+        self.assertNotIn('mullvad', left.lower())
+        self.assertIn("BP='brave.com/brave/brave'", r)
+
+    def test_build_shows_the_old_browser_is_gone(self):
+        self.assertRegex(POST, r'for p in cage brave-browser mullvad-browser ')
+        self.assertNotIn('dnf -y install mullvad-browser', POST)
+        self.assertNotIn('.browsevm/profile', POST)
+
+    def test_units_polkit_domain_launcher(self):
+        rules = self.read('60-browsevm.rules')
+        self.assertIn('unit != "browsevm@brave.service"', rules)
+        self.assertNotIn('mullvad', rules.lower())
+        self.assertIn('<entry>browsevm-browser brave</entry>', self.read('domain.xml'))
+        self.assertIn('BROWSERS=(brave) ', self.read('browsevm-ctl.sh'))
+        view = self.read('browsevm-view.sh')
+        self.assertNotIn('browsevm@mullvad', view)
+        self.assertIn('usage: browsevm [brave]', view)
+        self.assertFalse(os.path.exists(os.path.join(ROOT, 'browsevm', 'browsevm.desktop')))
+
+    def test_install_removes_the_old_launcher(self):
+        sh = self.read('browsevm.sh')
+        inst = re.search(r'^cmd_install\(\) \{\n(.*?)^\}', sh, re.S | re.M).group(1)
+        self.assertNotRegex(inst, r'"\$HERE/browsevm\.desktop"')
+        self.assertIn('rm -f /usr/local/share/applications/browsevm.desktop', inst)
+        self.assertIn('UNITS=(browsevm@brave.service)', sh)
+        self.assertNotIn('MULLVAD_REPO', sh)
+        rep = re.search(r'^cmd_report\(\) \{\n(.*?)^\}', sh, re.S | re.M).group(1)
+        self.assertIn('[[ $b == brave ]] || die', rep)
+
+    def test_no_loop_over_one_word(self):
+        """ShellCheck SC2043 (a loop that runs once; the CI's lint fails on it): left by
+        the removal in browsevm-view.sh, 2026-12-11. ShellCheck is not in every test
+        sandbox: this one pattern is checked here too."""
+        for name in sorted(os.listdir(os.path.join(ROOT, 'browsevm'))):
+            if not name.endswith('.sh'):
+                continue
+            for n, line in enumerate(self.read(name).splitlines(), 1):
+                m = re.match(r'\s*for \w+ in ([^;]*); do', line)
+                if m:
+                    words = m.group(1).split()
+                    self.assertFalse(len(words) == 1 and not re.search(r'[$*?{\[]', words[0]),
+                                     f'{name}:{n}: {line.strip()}')
 
 
 if __name__ == '__main__':

@@ -116,7 +116,7 @@ MAKE_CUT = r'/^make_xml()/,/^}/p'
 DOMAIN = """<domain type='kvm'>
   <sysinfo type='smbios'>
     <oemStrings>
-      <entry>browsevm-browser mullvad</entry>
+      <entry>browsevm-browser brave</entry>
     </oemStrings>
   </sysinfo>
 </domain>
@@ -149,8 +149,18 @@ class MakeXml(unittest.TestCase):
         with open(self.out, encoding='ascii') as f:
             out = f.read()
         self.assertIn('<entry>browsevm-browser brave</entry>', out)
+        self.assertEqual(out, DOMAIN)
+
+    def test_old_entry_rewritten(self):
+        """A domain file of before 2026-12-11 (Mullvad Browser's entry) starts Brave."""
+        with open(self.src, 'w', encoding='ascii') as f:
+            f.write(DOMAIN.replace('brave', 'mullvad'))
+        r = self.make('brave')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.out, encoding='ascii') as f:
+            out = f.read()
         self.assertNotIn('mullvad', out)
-        self.assertEqual(out.replace('brave', 'mullvad'), DOMAIN)
+        self.assertEqual(out, DOMAIN)
 
     def test_group_writable_refused(self):
         os.chmod(self.src, 0o664)

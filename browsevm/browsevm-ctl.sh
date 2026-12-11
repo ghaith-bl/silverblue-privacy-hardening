@@ -6,7 +6,7 @@
 # browsevm@<browser>.service only: the daily user starts / stops those units (polkit
 # rule) and never talks to libvirt itself (libvirt access = root).
 #
-#   browsevm-ctl start <mullvad|brave> [<domain xml>]
+#   browsevm-ctl start <brave> [<domain xml>]
 #                        a transient domain from /etc/browsevm/domain.xml (or the given
 #                        file: browsevm.sh report only; root's, not writable by others)
 #                        with the browser in its SMBIOS OEM string (the guest's kiosk
@@ -48,7 +48,7 @@ SOCK_TYPE=qemu_var_run_t                 # svirt_t may create a socket in a dir 
 SOCK_WAIT=30                             # x 0.5 s
 STOP_SECS=20
 BUILD_LOCK=/run/browsevm-build.lock      # held by browsevm.sh build / update (same path there)
-BROWSERS=(mullvad brave)
+BROWSERS=(brave)   # Mullvad Browser left the image 2026-12-11
 V=(virsh -q -c qemu:///system)
 TMPX=""                                  # the transient domain's file while a start runs
 trap '[[ -n $TMPX ]] && rm -f -- "$TMPX"' EXIT

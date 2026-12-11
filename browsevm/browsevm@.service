@@ -1,5 +1,5 @@
 # browsevm@.service - the throwaway browsing VM with one browser (docs/browsevm.md)
-# Instances: browsevm@mullvad.service (Mullvad Browser), browsevm@brave.service (Brave).
+# Instance: browsevm@brave.service (Brave, the only browser since 2026-12-11).
 # One VM: a second instance is refused by browsevm-ctl while the first one runs.
 # Installed by "browsevm.sh install" to /etc/systemd/system. Never enabled: started on
 # demand by the daily user (polkit rule 60-browsevm.rules) through /usr/local/bin/browsevm.

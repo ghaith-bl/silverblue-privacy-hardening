@@ -16,6 +16,7 @@ spec = importlib.util.spec_from_file_location("browsevm_version", PATH)
 BV = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(BV)
 
+# a base.info of before 2026-12-11: Mullvad Browser was in the image too (now ignored)
 INFO = ("built 1764000000 2025-11-24T10:00:00+03:00\n"
         "browser mullvad-browser-16.0.1-1.x86_64\n"
         "browser brave-browser-1.99.57-1.x86_64\n"
@@ -58,12 +59,11 @@ class Fake:
         return data
 
 
-def site(mullvad, brave, gz=True):
-    """Both repositories: repo file, repomd, primary (gz or plain)."""
+def site(brave, gz=True):
+    """Brave's repository: repo file, repomd, primary (gz or plain)."""
     pages = {}
     for (name, url), pkgs, base in (
-            (BV.REPOS[0], mullvad, "https://repository.mullvad.net/rpm/stable/x86_64/"),
-            (BV.REPOS[1], brave, "https://brave-browser-rpm-release.s3.brave.com/x86_64/")):
+            (BV.REPOS[0], brave, "https://brave-browser-rpm-release.s3.brave.com/x86_64/"),):
         pages[url] = (f"[{name}]\nname=x\nbaseurl={base.replace('x86_64', '$basearch')}\n"
                       "enabled=1\ngpgcheck=1\ngpgkey=https://example.invalid/key\n").encode()
         raw = primary(pkgs)
@@ -74,6 +74,7 @@ def site(mullvad, brave, gz=True):
     return pages
 
 
+# another vendor's list (parsing and zstd only; Mullvad Browser left the image 2026-12-11)
 MULLVAD = [("mullvad-browser", "x86_64", "16.0.1", "1"), ("mullvad-vpn", "x86_64", "2026.1", "1"),
            ("mullvad-browser", "x86_64", "15.0.9", "1")]
 BRAVE = [("brave-browser", "x86_64", "1.99.57", "1"), ("brave-browser", "aarch64", "9.0.0", "1"),
@@ -124,8 +125,9 @@ class VercmpTest(unittest.TestCase):
 
 class InfoTest(unittest.TestCase):
     def test_parse_info(self):
-        self.assertEqual(BV.parse_info(INFO), {"mullvad-browser": ("16.0.1", "1"),
-                                               "brave-browser": ("1.99.57", "1")})
+        # Brave only: the old Mullvad Browser line of a base.info is ignored
+        self.assertEqual(BV.parse_info(INFO), {"brave-browser": ("1.99.57", "1")})
+        self.assertEqual([n for n, _ in BV.REPOS], ["brave-browser"])
         self.assertEqual(BV.parse_info("browser brave-browser-1.2-3\n"),
                          {"brave-browser": ("1.2", "3")})                  # no arch
         self.assertEqual(BV.parse_info("browser brave-browser-beta-1.2-3.x86_64\n"), {})
@@ -134,15 +136,21 @@ class InfoTest(unittest.TestCase):
 
     def test_older(self):
         out = []
-        self.assertEqual(BV.cmd_older(INFO, INFO.replace("16.0.1", "16.0.2"), out.append), 0)
-        self.assertIn("mullvad-browser: 16.0.1-1 -> 16.0.2-1", out)
+        self.assertEqual(BV.cmd_older(INFO, INFO.replace("1.99.57", "1.99.60"), out.append), 0)
+        self.assertIn("brave-browser: 1.99.57-1 -> 1.99.60-1", out)
+        # the first build without Mullvad Browser after a base that had it: taken
+        out = []
+        self.assertEqual(BV.cmd_older(INFO, "browser brave-browser-1.99.57-1.x86_64\n",
+                                      out.append), 0)
+        self.assertFalse([l for l in out if "mullvad" in l])
         out = []
         self.assertEqual(BV.cmd_older(INFO, INFO.replace("1.99.57", "1.98.99"), out.append), 1)
         self.assertIn("brave-browser: OLDER than before: 1.99.57-1 -> 1.98.99-1", out)
         out = []
+        # a build without Brave (only a line the tool no longer reads): not taken
         new = "browser mullvad-browser-16.0.1-1.x86_64\n"
-        self.assertEqual(BV.cmd_older(INFO, new, out.append), 1)
-        self.assertIn("brave-browser: 1.99.57-1 before, none now", out)
+        self.assertEqual(BV.cmd_older(INFO, new, out.append), 2)
+        self.assertIn("new build: no browser versions", out)
         self.assertEqual(BV.cmd_older("", INFO, out.append), 0)         # first build
         self.assertEqual(BV.cmd_older(INFO, "junk", out.append), 2)
 
@@ -176,40 +184,35 @@ class RepoTest(unittest.TestCase):
             BV.newest_in(b"<metadata><package>", "x")
 
     def test_newest_same(self):
-        f = Fake(site(MULLVAD, BRAVE))
+        f = Fake(site(BRAVE))
         out = []
         self.assertEqual(BV.cmd_newest("45", INFO, f, out.append), 0)
-        self.assertEqual(out, ["mullvad-browser: base 16.0.1-1, repository 16.0.1-1: same",
-                               "brave-browser: base 1.99.57-1, repository 1.99.57-1: same"])
-        self.assertEqual(len(f.asked), 6)
+        self.assertEqual(out, ["brave-browser: base 1.99.57-1, repository 1.99.57-1: same"])
+        self.assertEqual(len(f.asked), 3)
         self.assertTrue(all(u.startswith("https://") for u in f.asked))
 
     def test_newest_newer(self):
         out = []
-        f = Fake(site(MULLVAD, BRAVE + [("brave-browser", "x86_64", "1.99.100", "1")], gz=False))
+        f = Fake(site(BRAVE + [("brave-browser", "x86_64", "1.99.100", "1")], gz=False))
         self.assertEqual(BV.cmd_newest("45", INFO, f, out.append), 1)
         self.assertIn("brave-browser: base 1.99.57-1, repository 1.99.100-1: newer", out)
         out = []
-        self.assertEqual(BV.cmd_newest("45", "", Fake(site(MULLVAD, BRAVE)), out.append), 1)
-        self.assertIn("mullvad-browser: base none, repository 16.0.1-1: newer", out)
+        self.assertEqual(BV.cmd_newest("45", "", Fake(site(BRAVE)), out.append), 1)
+        self.assertIn("brave-browser: base none, repository 1.99.57-1: newer", out)
 
     def test_newest_failures(self):
-        pages = site(MULLVAD, BRAVE)
+        pages = site(BRAVE)
         for url in list(pages):
             if url.endswith(".xml.gz") and "brave" in url:
                 pages[url] = gzip.compress(primary(BRAVE + [("brave-browser", "x86_64",
                                                              "9.9.9", "1")]))
         out = []
         self.assertEqual(BV.cmd_newest("45", INFO, Fake(pages), out.append), 2)
-        self.assertIn("checksum does not match", out[1])                  # swapped list
+        self.assertIn("checksum does not match", out[0])                  # swapped list
         del pages[BV.REPOS[0][1]]
         out = []
         self.assertEqual(BV.cmd_newest("45", INFO, Fake(pages), out.append), 2)
         self.assertIn("check failed", out[0])
-        # one repository newer, the other failed: newer wins (the rebuild covers both)
-        pages = site(MULLVAD + [("mullvad-browser", "x86_64", "16.5", "1")], BRAVE)
-        del pages[BV.REPOS[1][1]]
-        self.assertEqual(BV.cmd_newest("45", INFO, Fake(pages), out.append), 1)
 
     def test_unpack_limits(self):
         old = BV.UNPACKED_MAX
@@ -222,7 +225,7 @@ class RepoTest(unittest.TestCase):
             BV.unpack("p.sqlite.bz2x", b"x")
 
     def test_zstd(self):
-        """Mullvad's lists are zstd (host 2026-12-06): Python 3.14 reads them; before
+        """Mullvad Browser's lists were zstd (host 2026-12-06): Python 3.14 reads them; before
         3.14 the check says why it cannot."""
         zstd = BV._zstd()
         if zstd is None:
@@ -265,7 +268,7 @@ class WiringTest(unittest.TestCase):
         no read access to the file)."""
         with open(PATH, "rb") as f:
             r = subprocess.run([sys.executable, "-I", "-B", "-", "older", INFO,
-                                INFO.replace("16.0.1", "15.0")], stdin=f,
+                                INFO.replace("1.99.57", "1.98.0")], stdin=f,
                                capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("OLDER than before", r.stdout)

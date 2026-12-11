@@ -1,5 +1,5 @@
 # browsevm.ks - unattended install of the browsevm base image (Fedora minimal + cage
-# kiosk + Mullvad Browser + Brave, one of them per start). Used by browsevm.sh build, which fills the release (@...@)
+# kiosk + Brave). Used by browsevm.sh build, which fills the release (@...@)
 # and injects this file into the installer's initrd (only the kickstart is carried over
 # to the installed system, so everything else is written from %post).
 # Nothing here is a secret: the only user has a locked password and no sudo.
@@ -63,14 +63,11 @@ say() { echo "BROWSEVM: $*" > /dev/ttyS0; }
 # only (gpgkey=file://...), gpgcheck forced on in every section of the repo file.
 # A compromised download server could otherwise hand out its own key with its own
 # packages. Fingerprints checked by hand 2026-12-07:
-# - Mullvad: its code signing key (mullvad.net "Verifying signatures"; the same key dnf
-#   imports from repository.mullvad.net/rpm/mullvad-keyring.asc)
 # - Brave: the three "Brave Linux Release" keys dnf imports from brave-core.asc (Brave's
 #   signing keys page shows the key blocks, no fingerprints) + Brave's 2018 key (expired
 #   2025, may still be in the file). A new vendor key = the build stops: compare it with
 #   the vendor's page, then add it here
 KEYDIR=/etc/pki/rpm-gpg
-MULLVAD_FPRS="A1198702FC3E0A09A9AE5B75D5A1D4F266DE8DDF"
 BRAVE_FPRS="B2A3DCA350E67256740DF904DE4EC67BE4B0DCA0 47D32A74E9A9E013A4B4926C68D513D36A73CD96
             DBF1A116C220B8C7164F98230686B78420038257 D8BAD4DE7EE17AF52A834B2D0BB75829C2D4E821"
 # $1 name, $2 repo file, $3 pinned fingerprints. 0 = $KEYDIR/browsevm-$1.asc
@@ -116,41 +113,10 @@ pin_key() {
   say "key $name pinned ok:$all"
 }
 
-# the browser: Mullvad Browser from Mullvad's own rpm repository, the way Mullvad
-# documents it for Fedora (its repo file, then dnf install). Installed here with dnf so
-# the package's signature is checked against the pinned key (above).
-# Left as shipped except the security level (below, the kiosk's profile): any other
-# setting of ours would make this browser different from everybody else's, and looking
-# the same is what it is for.
-mb=""
-repo=/etc/yum.repos.d/mullvad.repo
-if curl -fsSL --retry 3 --max-time 60 -o "$repo" https://repository.mullvad.net/rpm/stable/mullvad.repo &&
-   pin_key mullvad "$repo" "$MULLVAD_FPRS"; then
-  say "browser repo gpgcheck $(grep -c '^gpgcheck=1' "$repo"), key $(sed -n 's/^gpgkey=//p' "$repo" | sort -u | tr '\n' ' ')"
-  dnf -y install mullvad-browser > /tmp/mullvad-install.log 2>&1
-  mb=$(rpm -q mullvad-browser 2>/dev/null) || mb=""
-else
-  rm -f "$repo"
-  echo "repo file not downloaded, or its key not a pinned one" > /tmp/mullvad-install.log
-fi
-if [ -n "$mb" ]; then
-  say "browser $mb"
-  say "browser command $(command -v mullvad-browser || echo MISSING)"
-  # the browser's own libraries sit next to libxul (its start script sets the path)
-  xul=$(rpm -ql mullvad-browser | grep -m1 '/libxul\.so$')
-  miss=$(LD_LIBRARY_PATH=${xul%/*} ldd "$xul" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
-  say "browser libraries missing: ${miss:-none}"
-else
-  say "MISSING mullvad-browser"
-  tail -n 4 /tmp/mullvad-install.log | while read -r l; do say "dnf: $l"; done
-fi
-rm -f /tmp/mullvad-install.log
-
-# the second browser: Brave from Brave's own rpm repository, the way Brave documents it
-# for Fedora Atomic (its repo file into /etc/yum.repos.d, then install). Same rules as
-# above: gpgcheck forced on, the pinned key only. Chosen per start by the host
-# (browsevm-select below): more sites work in it (fingerprint randomized per site
-# instead of one look for everybody).
+# the browser: Brave from Brave's own rpm repository, the way Brave documents it for
+# Fedora Atomic (its repo file into /etc/yum.repos.d, then install): gpgcheck forced on,
+# the pinned key only (pin_key above). The only browser since 2026-12-11 (Mullvad
+# Browser removed: a smaller image, a shorter build).
 bb=""
 repo=/etc/yum.repos.d/brave-browser.repo
 if curl -fsSL --retry 3 --max-time 60 -o "$repo" https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo &&
@@ -405,7 +371,7 @@ else
 fi
 
 # guest kernel settings (the kernel arguments are on the bootloader line above). User
-# namespaces stay: both browsers' sandboxes need them.
+# namespaces stay: Brave's sandbox needs them.
 cat > /etc/sysctl.d/90-browsevm.conf <<'SYSCTL'
 # browsevm guest kernel (docs/browsevm.md): less for a page that reached the guest
 kernel.io_uring_disabled = 2
@@ -476,80 +442,24 @@ WantedBy=graphical.target
 Alias=display-manager.service
 DefaultInstance=tty1
 UNIT
-# Mullvad Browser's profile: a fixed directory (--profile), new at every start of the VM
-# like everything else on its disk. user.js = the browser's own security level Safer
-# (JavaScript off on non-HTTPS sites, JIT and some fonts / math off everywhere, audio /
-# video click to play). NoScript, shipped with the browser, is what applies the level:
-# it stays, its toolbar button stays hidden (the browser's default). Safer is a level the
-# browser offers to everybody: users at Safer look like each other. user.js is root's
-# (the browser reads it, never writes it).
-P=/home/web/.browsevm/profile
-install -d -m 0700 -o web -g web /home/web/.browsevm "$P"
-cat > "$P/user.js" <<'USERJS'
-// browsevm: the browser's own security level Safer
-user_pref("browser.security_level.security_slider", 2);
-user_pref("browser.security_level.security_custom", false);
-USERJS
-chmod 0644 "$P/user.js"
-say "profile $P, security level $(sed -n 's/.*security_slider", *\([0-9]*\).*/\1/p' "$P/user.js") (2 = Safer)"
-# the Mullvad Browser Extension (shipped with the browser) asks for its optional
-# permissions (proxy, tabs, all sites) before its proxy feature works, and every VM
-# start is a new profile: granted here, before the first start. Firefox keeps granted
-# optional permissions in the profile's extension-store; on a new profile it takes them
-# over once from extension-preferences.json (the older store's file). Only permissions
-# the extension's manifest lists as optional are used.
-MBX='{d19a89b9-76c1-4a61-bcd4-49e8de916403}'
-printf '{"%s":{"permissions":["proxy","tabs"],"origins":["<all_urls>"]}}\n' "$MBX" > "$P/extension-preferences.json"
-chown web:web "$P/extension-preferences.json"
-chmod 0600 "$P/extension-preferences.json"
-say "browser extensions shipped: $(rpm -ql mullvad-browser 2>/dev/null | grep -o 'distribution/extensions/[^/]*\.xpi$' | sed 's|.*/||' | tr '\n' ' ')"
-say "Mullvad extension $MBX permissions preset: proxy tabs <all_urls>"
 
-# what cage runs: the browser in the foreground for as long as it lives (its start
-# script may detach). cage ends with its client and the unit starts both again.
-# The browser's own default is X11 (the Tor Project keeps Wayland off: one more thing
-# that would differ between users), so it runs on cage's Xwayland. Without Xwayland
-# (no DISPLAY) it is told to use Wayland: better than no browser.
-# First start of every VM start: headless, closed again after its extensions are set
-# up. A security level preset before the first start of a new profile was not applied
-# until a restart (Tor forum, Tor Browser 12.0; tor-browser#44687 in 16.0a4), and every
-# VM start is a new profile: the window only ever shows its second start.
-# Brave (when the host chose it: /run/browsevm-browser, from browsevm-select): its own
-# throwaway data directory, no first-run pages, software rendering (no GPU in the VM),
-# X11 on cage's Xwayland like the other one.
+# what cage runs: Brave in the foreground for as long as it lives (its start script may
+# detach); cage ends with its client and the unit starts both again. Its own throwaway
+# data directory, no first-run pages, software rendering (no GPU in the VM), X11 on
+# cage's Xwayland (Wayland without Xwayland). A report run with probes gives it one page
+# to open (/run/browsevm-start-url, from browsevm-select).
 cat > /usr/local/bin/browsevm-kiosk <<'KIOSK'
 #!/bin/bash
-P=/home/web/.browsevm/profile
 S=/home/web/.browsevm/state
 me=$(id -u)
-B=${BROWSEVM_BROWSER:-$(cat /run/browsevm-browser 2>/dev/null)}
 mkdir -p "$S"
 id -Z > "$S/context" 2>&1
-if [ "$B" = brave ]; then
-  plat=x11
-  [ -n "${DISPLAY:-}" ] || plat=wayland
-  u=$(cat /run/browsevm-start-url 2>/dev/null)
-  brave-browser --no-first-run --no-default-browser-check --disable-gpu \
-    --ozone-platform="$plat" --user-data-dir=/home/web/.browsevm/brave ${u:+"$u"}
-  while pgrep -u "$me" -f 'brave.com/brave/brave' >/dev/null; do sleep 2; done
-  exit 0
-fi
-running() { pgrep -u "$me" -f 'mullvad-?browser' >/dev/null; }
-[ -n "${DISPLAY:-}" ] || export MOZ_ENABLE_WAYLAND=1
-if [ ! -e "$S/warm" ]; then
-  t0=$SECONDS
-  mullvad-browser --headless --profile "$P" about:blank >/dev/null 2>&1 &
-  for _ in $(seq 40); do [ -s "$P/extensions.json" ] && break; sleep 1; done
-  sleep 8
-  pkill -TERM -u "$me" -f 'mullvad-?browser'
-  for _ in $(seq 20); do running || break; sleep 1; done
-  if running; then pkill -KILL -u "$me" -f 'mullvad-?browser'; echo kill > "$S/warm-end"
-  else echo term > "$S/warm-end"; fi
-  sleep 1
-  echo "$((SECONDS - t0))" > "$S/warm"
-fi
-mullvad-browser --profile "$P"
-while running; do sleep 2; done
+plat=x11
+[ -n "${DISPLAY:-}" ] || plat=wayland
+u=$(cat /run/browsevm-start-url 2>/dev/null)
+brave-browser --no-first-run --no-default-browser-check --disable-gpu \
+  --ozone-platform="$plat" --user-data-dir=/home/web/.browsevm/brave ${u:+"$u"}
+while pgrep -u "$me" -f 'brave.com/brave/brave' >/dev/null; do sleep 2; done
 KIOSK
 chmod 0755 /usr/local/bin/browsevm-kiosk
 # the kiosk as a confined SELinux user: web is mapped to user_u (user_t: no su / sudo /
@@ -588,8 +498,8 @@ UNIT
 systemctl enable browsevm-sebool.service >/dev/null 2>&1
 # user_exec_content off takes "map" too: Fedora's exec permission set carries it, and the
 # boolean is the only rule that gives user_t map on its home and /tmp files. Without it
-# (first try) Mullvad Browser's database shared memory and the accessibility bus's
-# settings were denied (map), and Brave did not start. A small module gives
+# (first try) shared memory of the browsers then in the image and the accessibility
+# bus's settings were denied (map), and Brave did not start. A small module gives
 # map back - never execute: execve and executable mappings of those files still need
 # "execute", which stays denied. -n: built into the image's policy, loaded at its boot.
 cat > /root/browsevm_map.cil <<'CIL'
@@ -655,9 +565,8 @@ printf '[Login]\nNAutoVTs=0\nReserveVT=0\n' > /etc/systemd/logind.conf.d/browsev
 cat > /usr/local/sbin/browsevm-report <<'REPORT'
 #!/bin/bash
 ( : > /dev/ttyS0 ) 2>/dev/null || exit 0
-P=/home/web/.browsevm/profile
 S=/home/web/.browsevm/state
-BP='mullvad-?browser|brave.com/brave/brave'
+BP='brave.com/brave/brave'
 # --- report functions (the tests run them on made-up directories)
 # list_version <dir>: the installed version of a Brave component. Chromium's component
 # installer makes the component's directory when the component is registered; the
@@ -694,11 +603,9 @@ renderer_line() {
   echo "RENDERER pid $1 jitless $j seccomp ${sc:-?} pidns-depth ${dep:-?} nnp ${nn:-?} exec-anon $xa cmdline ${#cl} js-flags ${jf:-none}"
 }
 # --- end of report functions
-# Mullvad Browser's first start is headless (up to about a minute): wait for the window.
-# The choice is read again every round (written by browsevm-select before cage starts).
+# wait for the browser (cage starts it after browsevm-select)
 for _ in $(seq 30); do
-  B=$(cat /run/browsevm-browser 2>/dev/null)
-  if pgrep -u web -f "$BP" >/dev/null && { [ "$B" = brave ] || [ -e "$S/warm" ]; }; then break; fi
+  pgrep -u web -f "$BP" >/dev/null && break
   sleep 5
 done
 sleep 20
@@ -742,7 +649,7 @@ if [ "$B" = brave ] && [ -s /run/browsevm-start-url ]; then
 fi
 {
   echo "BROWSEVM-REPORT begin"
-  echo "BROWSER ${B:-none} (chosen by the host)"
+  echo "BROWSER ${B:-none} (from browsevm-select)"
   echo "-- cage unit"
   systemctl show cage@tty1.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus | tr '\n' ' '
   echo
@@ -755,7 +662,7 @@ fi
   done
   echo "browser processes: $(pgrep -u web -c -f "$BP")"
   p=$(pgrep -u web -n -f "$BP")
-  [ -n "$p" ] && echo "display: $(tr '\0' '\n' < /proc/$p/environ | grep -E '^(DISPLAY|WAYLAND_DISPLAY|MOZ_ENABLE_WAYLAND)=' | tr '\n' ' ')"
+  [ -n "$p" ] && echo "display: $(tr '\0' '\n' < /proc/$p/environ | grep -E '^(DISPLAY|WAYLAND_DISPLAY)=' | tr '\n' ' ')"
   pgrep -a Xwayland | cut -c1-100
   echo "-- sessions"
   loginctl list-sessions --no-legend --no-pager
@@ -788,7 +695,6 @@ fi
   # when it did
   echo "-- kiosk log (cage + browser), last 25 lines"
   journalctl -b -u cage@tty1.service --no-pager -o cat -n 25 | cut -c1-200
-  if [ "$B" = brave ]; then
   echo "-- Brave"
   p=$(pgrep -u web -o -f 'brave.com/brave/brave')
   [ -n "$p" ] && echo "browser command: $(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-200)"
@@ -835,19 +741,6 @@ fi
     echo "$l" | cut -c1-200
   done
   echo "RENDERERS $nr jitless $nj seccomp2 $nsc own-pidns $npn jitless-without-exec $njx"
-  else
-  echo "-- security level (kiosk profile $P)"
-  echo "first start (headless): $(cat "$S/warm" 2>/dev/null || echo none) s, ended by $(cat "$S/warm-end" 2>/dev/null || echo -)"
-  p=$(pgrep -u web -o -f 'mullvad-?browser')
-  [ -n "$p" ] && echo "browser command: $(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-160)"
-  if [ -f "$P/prefs.js" ]; then
-    grep -E 'security_level|hideNoScript' "$P/prefs.js" | cut -c1-120
-  else
-    echo "no prefs.js in the profile"
-  fi
-  echo "-- Mullvad extension permissions (preset)"
-  echo "extension-preferences.json: $([ -e "$P/extension-preferences.json" ] && echo "still there" || echo "taken over (gone)")"
-  fi
   echo "-- guest kernel (sysctl file, kernel command line)"
   for k in kernel.io_uring_disabled kernel.unprivileged_bpf_disabled vm.unprivileged_userfaultfd \
            kernel.kptr_restrict kernel.dmesg_restrict kernel.kexec_load_disabled kernel.yama.ptrace_scope \
@@ -864,7 +757,7 @@ fi
   echo "-- errors of this boot"
   journalctl -b -p err --no-pager -o cat -n 12 | cut -c1-200
   echo "-- versions"
-  rpm -q mullvad-browser brave-browser cage xorg-x11-server-Xwayland kernel-core | tr '\n' ' '
+  rpm -q brave-browser cage xorg-x11-server-Xwayland kernel-core | tr '\n' ' '
   echo
   # probes, only when the host asked for them (browsevm.sh report with
   # BROWSEVM_REPORT_PROBE: an SMBIOS OEM string "browsevm-probe <ip>:<port> ..."):
@@ -919,18 +812,16 @@ WantedBy=multi-user.target
 UNIT
 systemctl enable browsevm-report.service >/dev/null 2>&1
 
-# which browser this start: the host puts "browsevm-browser mullvad|brave" into an SMBIOS
-# OEM string of the domain (browsevm-ctl, at every start). Read by root before cage
-# starts (the DMI table is root's), written to /run/browsevm-browser for the kiosk.
-# Anything else, or nothing: Mullvad Browser.
+# this start: the host puts "browsevm-browser brave" (and, for a report run with probes,
+# "browsevm-probe ...") into SMBIOS OEM strings of the domain (browsevm-ctl, at every
+# start). Read by root before cage starts (the DMI table is root's). Brave is the only
+# browser (2026-12-11): /run/browsevm-browser says so for the report.
 cat > /usr/local/sbin/browsevm-select <<'SELECT'
 #!/bin/bash
 dmi=${BROWSEVM_DMI:-/sys/firmware/dmi/entries/11-0/raw}
 run=${BROWSEVM_RUN:-/run}
 oem=$(tr -c '[:print:]' '\n' < "$dmi" 2>/dev/null)
-b=$(printf '%s\n' "$oem" | grep -o 'browsevm-browser [a-z]*' | head -n 1)
-b=${b#browsevm-browser }
-case $b in brave) ;; *) b=mullvad ;; esac
+b=brave
 echo "$b" > "$run/browsevm-browser"
 echo "BROWSEVM_BROWSER=$b" > "$run/browsevm-browser.env"
 # a report run with probes: Brave opens one web page (Mullvad's own check page, as the
@@ -966,7 +857,8 @@ firewall-offline-cmd --set-default-zone=drop >/dev/null
 mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nStorage=volatile\n' > /etc/systemd/journald.conf.d/browsevm.conf
 
-for p in cage mullvad-browser brave-browser xorg-x11-server-Xwayland gtk3 pipewire wireplumber mesa-dri-drivers \
+# mullvad-browser: must say "no" (left the image 2026-12-11)
+for p in cage brave-browser mullvad-browser xorg-x11-server-Xwayland gtk3 pipewire wireplumber mesa-dri-drivers \
          firefox openssh-server qemu-guest-agent spice-vdagent; do
   if rpm -q "$p" >/dev/null 2>&1; then say "pkg $p yes"; else say "pkg $p no"; fi
 done

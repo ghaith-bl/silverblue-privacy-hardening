@@ -5,8 +5,8 @@ Updates). Run by browsevm.sh as nobody (setpriv), the program read from stdin, s
 needs no file access; nothing is written.
 
   python3 -I -B - newest <fedora release> "<base.info text>"   < browsevm-version.py
-      0 = the base has the newest of both browsers, 1 = a repository has a newer one
-      (or the base lacks one), 2 = the check failed (network, metadata)
+      0 = the base has the newest browser, 1 = the repository has a newer one (or the
+      base lacks it), 2 = the check failed (network, metadata)
   python3 -I -B - older "<old base.info text>" "<new base.info text>"   < browsevm-version.py
       0 = no browser older than in the base before, 1 = one is older, 2 = bad input
 
@@ -38,7 +38,6 @@ import xml.etree.ElementTree as ET
 
 # same URLs as browsevm.ks (%post) and browsevm.sh (tests/test_browsevm_version.py)
 REPOS = (
-    ("mullvad-browser", "https://repository.mullvad.net/rpm/stable/mullvad.repo"),
     ("brave-browser", "https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo"),
 )
 ARCHES = ("x86_64", "noarch")
@@ -210,7 +209,8 @@ def _zstd():
 
 
 def unpack(href: str, data: bytes) -> bytes:
-    """Mullvad's repository lists are zstd (host 2026-12-06), Brave's gzip."""
+    """Brave's list is gzip; zstd (Mullvad Browser's repository, until 2026-12-11), xz,
+    bz2 and plain xml are read too."""
     errors = (OSError, EOFError, lzma.LZMAError, ValueError)
     if href.endswith(".zst"):
         zstd = _zstd()

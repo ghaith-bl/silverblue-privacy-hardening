@@ -9,16 +9,15 @@
 #   sudo browsevm/browsevm.sh newest     the repositories' newest browsers vs the base
 #   sudo DAILY_USER=<daily user> browsevm/browsevm.sh install
 #                                        domain, units, polkit rule, launchers, update timer
-#   sudo browsevm/browsevm.sh report [mullvad|brave]
+#   sudo browsevm/browsevm.sh report [brave]
 #                                        one start with a serial port: the kiosk's own state
 #
-# build: Fedora minimal + cage + Mullvad Browser + Brave from browsevm.ks, network
-# "browse" (section browsevm). Both browsers come from their makers' own rpm
-# repositories, added in the kickstart's %post the way each documents it (repo file,
-# signature checked by dnf against a key whose fingerprint is pinned in the kickstart: a
-# key not pinned = nothing of that vendor installed = build not good). Mullvad Browser
-# is left as shipped (one look for everybody who uses it) except its security level;
-# Brave gets managed policies and its extra filter lists (Local State).
+# build: Fedora minimal + cage + Brave from browsevm.ks, network "browse" (section
+# browsevm). Brave comes from Brave's own rpm repository, added in the kickstart's %post
+# the way Brave documents it (repo file, signature checked by dnf against a key whose
+# fingerprint is pinned in the kickstart: a key not pinned = Brave not installed = build
+# not good), with managed policies and its filter lists (Local State, baked in). Mullvad
+# Browser was the second browser until 2026-12-11 (removed: smaller image, shorter build).
 # The base image is never booted for browsing: the VM runs on a throwaway
 # overlay.
 # --iso: installer (kernel, initrd, stage2) from a local Fedora Everything netinst ISO
@@ -30,8 +29,8 @@
 # stops (it would take many hours); BROWSEVM_MIN_KBPS=0 builds anyway.
 #
 # update: build with --force from the newest kept netinst ISO, under a lock (the VM
-# cannot start meanwhile); good = the install finished with both browsers and neither
-# is older than in the base before (browsevm-version.py older): the old base deleted,
+# cannot start meanwhile); good = the install finished with Brave, not older than in
+# the base before (browsevm-version.py older): the old base deleted,
 # versions old -> new printed, $INFO written. Not good: the old base back.
 # --if-older N: nothing to do while the base is younger than N days, unless --if-newer
 # and a repository has a newer browser than the base (browsevm-version.py newest, two
@@ -50,10 +49,10 @@
 # without an SMT sibling). libvirt keeps no definition: every start is a transient domain
 # made from that file (an older install's persistent "browsevm" is removed). Installs
 # browsevm-ctl (root, run by browsevm@<browser>.service only), browsevm@.service (never
-# enabled), a polkit rule (DAILY_USER may start / stop browsevm@mullvad / @brave, nothing
-# else), /usr/local/bin/browsevm (start + remote-viewer + stop when the window closes)
-# and its two desktop entries, the viewer's Wayland relay (beta), the viewer's own
-# restricted sound socket (browsevm-pulse.conf as a pipewire-pulse drop-in) and a
+# enabled), a polkit rule (DAILY_USER may start / stop browsevm@brave, nothing else),
+# /usr/local/bin/browsevm (start + remote-viewer + stop when the window closes) and its
+# desktop entry (the old Mullvad Browser entry removed), the viewer's Wayland relay
+# (beta), the viewer's own restricted sound socket (browsevm-pulse.conf as a pipewire-pulse drop-in) and a
 # root-owned copy of this script + the kickstart in $LIB, browsevm-update.timer
 # (enabled). The daily user gets no libvirt access. Run again after a change here; the
 # VM must be off.
@@ -83,7 +82,6 @@ SOCK=/run/browsevm/spice.sock    # same path in browsevm-ctl.sh and browsevm-vie
 ETC=/etc/browsevm                # network.xml (section browsevm), domain.xml, view-user
 LOGDIR=/var/log/libvirt/qemu     # virtlogd writes here (virt_log_t); QEMU never opens it
 MIN_KBPS="${BROWSEVM_MIN_KBPS:-200}"
-MULLVAD_REPO=https://repository.mullvad.net/rpm/stable/mullvad.repo   # same URL in browsevm.ks
 BRAVE_REPO=https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo   # same URL in browsevm.ks
 BUILD_LOCK=/run/browsevm-build.lock   # held by build / update; browsevm-ctl / the launcher wait for it
 PENDING=/run/browsevm-update-pending  # an update was due while the VM ran (browsevm@.service: ExecStopPost)
@@ -93,7 +91,7 @@ INFO=/var/lib/browsevm/base.info      # date + browser versions of the last good
 PULSE_DIR=/etc/pipewire/pipewire-pulse.conf.d   # the viewer's restricted sound socket (browsevm-pulse.conf)
 VERSION_PY=$HERE/browsevm-version.py  # repositories' newest / older than before (as nobody)
 IMGDIR=/var/lib/libvirt/images        # base image, kept netinst ISO
-UNITS=(browsevm@mullvad.service browsevm@brave.service)
+UNITS=(browsevm@brave.service)
 SYSCPU=${BROWSEVM_SYSCPU:-/sys/devices/system/cpu}   # CPU topology (tests point it elsewhere)
 V=(virsh -q -c qemu:///system)
 TMPD=""
@@ -183,8 +181,6 @@ cmd_build() {
   TMPD=$tmp
 
   # the browser's repository must answer before 10 minutes of install are spent
-  curl -fsSL --max-time 30 -o /dev/null "$MULLVAD_REPO" || die "Mullvad's rpm repository not reachable: $MULLVAD_REPO"
-  ok "Mullvad rpm repository reachable"
   curl -fsSL --max-time 30 -o /dev/null "$BRAVE_REPO" || die "Brave's rpm repository not reachable: $BRAVE_REPO"
   ok "Brave rpm repository reachable"
 
@@ -338,16 +334,14 @@ cmd_newest() {
   return "$rc"
 }
 
-# good build = the install finished, both vendors' keys matched the pinned fingerprints
-# (browsevm.ks), both browsers are in the image and the kiosk's SELinux module is in
-# (without it the browsers cannot map their own files)
+# good build = the install finished, Brave's keys matched the pinned fingerprints
+# (browsevm.ks), Brave is in the image and the kiosk's SELinux module is in (without it
+# the browser cannot map its own files)
 build_good() {
   local log=$1
   [[ -f $log ]] && grep -a 'BROWSEVM: post done' "$log" >/dev/null &&
     grep -a 'BROWSEVM: selinux module browsevm_map installed' "$log" >/dev/null &&
-    grep -a 'BROWSEVM: key mullvad pinned ok' "$log" >/dev/null &&
     grep -a 'BROWSEVM: key brave pinned ok' "$log" >/dev/null &&
-    grep -a 'BROWSEVM: browser mullvad-browser-' "$log" >/dev/null &&
     grep -a 'BROWSEVM: browser brave-browser-' "$log" >/dev/null
 }
 
@@ -475,7 +469,7 @@ cmd_install() {
   for f in virsh systemctl qemu-img mountpoint; do
     command -v "$f" >/dev/null || die "$f missing"
   done
-  for f in domain.xml browsevm-ctl.sh browsevm-view.sh browsevm@.service 60-browsevm.rules browsevm.desktop \
+  for f in domain.xml browsevm-ctl.sh browsevm-view.sh browsevm@.service 60-browsevm.rules \
            browsevm-brave.desktop browsevm-update.service browsevm-update.timer browsevm.ks browsevm.sh \
            browsevm-wlrelay.py browsevm-version.py browsevm-pulse.conf; do
     [[ -f $HERE/$f ]] || die "$HERE/$f missing: run from the repo"
@@ -532,8 +526,11 @@ cmd_install() {
   fi
   sed "s|@USER@|$user|" "$HERE/60-browsevm.rules" > "$tmp/60-browsevm.rules"
   put 0644 "$tmp/60-browsevm.rules" /etc/polkit-1/rules.d/60-browsevm.rules
-  put 0644 "$HERE/browsevm.desktop" /usr/local/share/applications/browsevm.desktop
   put 0644 "$HERE/browsevm-brave.desktop" /usr/local/share/applications/browsevm-brave.desktop
+  # Mullvad Browser left the image (2026-12-11): its launcher goes too
+  if [[ -f /usr/local/share/applications/browsevm.desktop ]]; then
+    rm -f /usr/local/share/applications/browsevm.desktop && ok "old launcher 'browsevm Mullvad' removed"
+  fi
   # the viewer's sound: an own pipewire-pulse socket with restricted clients (play only,
   # no recording, no modules)
   install -d -m 0755 "$PULSE_DIR"
@@ -559,7 +556,7 @@ cmd_install() {
     warn "remote-viewer missing: sudo rpm-ostree install virt-viewer, reboot"
   [[ -x /usr/bin/bwrap ]] ||
     warn "bwrap missing: the viewer's sandbox (beta) cannot start; BROWSEVM_SANDBOX=0 browsevm ... starts without it"
-  ok "$user: open 'browsevm Mullvad' or 'browsevm Brave' from the app grid (or run: browsevm [mullvad|brave]); closing the window stops the VM"
+  ok "$user: open 'browsevm Brave' from the app grid (or run: browsevm); closing the window stops the VM"
   ok "$user: log out and in once after a change of $PULSE_DIR/99-browsevm.conf (the viewer's sound socket comes with pipewire-pulse's next start)"
 }
 
@@ -571,9 +568,9 @@ report_restore() {
 cmd_report() {
   local st tmp log="$LOGDIR/$DOM-report.serial.log" shot=${BROWSEVM_REPORT_SHOT:-}
   local probe=${BROWSEVM_REPORT_PROBE:-}
-  local secs=${BROWSEVM_REPORT_SECS:-240} t0 b=${1:-mullvad}
+  local secs=${BROWSEVM_REPORT_SECS:-240} t0 b=${1:-brave}
   [[ $# -le 1 ]] || die "report takes one browser at most"
-  [[ $b == mullvad || $b == brave ]] || die "report [mullvad|brave]"
+  [[ $b == brave ]] || die "report [brave] (Mullvad Browser left the image 2026-12-11)"
   [[ $EUID -eq 0 ]] || die "run with sudo"
   [[ $secs =~ ^[0-9]+$ ]] || die "BROWSEVM_REPORT_SECS must be a number"
   if [[ -n $probe ]]; then
