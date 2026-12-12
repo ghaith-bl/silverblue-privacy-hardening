@@ -1851,8 +1851,10 @@ fw_policy() {
 ## DNS (2026-12-07): the VM's dnsmasq asks the VPN's resolver straight (vpn_dns4 of hostfw's
 ## local.conf), never the host's resolver: a page timing lookups learned what the host had
 ## looked up lately (shared cache). Answers with a private / loopback address are dropped
-## (dnsmasq stop-dns-rebind: DNS rebinding, OWASP). STP off: one VM on the bridge, nothing for
-## the host's bridge code to learn from the guest's BPDUs.
+## (dnsmasq stop-dns-rebind: DNS rebinding, OWASP). Guests on the bridge cannot reach each
+## other (libvirt <port isolated='yes'/>: each guest port talks to the host / NAT only, never to
+## another guest port), so STP off: no loop possible, nothing for the host's bridge code to
+## learn from a guest's BPDUs.
 sec_browsevm() {
   local zone=browsevm net=browse xml=/etc/browsevm/network.xml want have rule dns cur
   if ! command -v virsh >/dev/null || ! command -v firewall-cmd >/dev/null; then
@@ -1925,6 +1927,7 @@ sec_browsevm() {
   <name>$net</name>
   <forward mode='nat'/>
   <bridge name='$BROWSEVM_BRIDGE' stp='off' delay='0' zone='$zone'/>
+  <port isolated='yes'/>
   <dns>
     <forwarder addr='$dns'/>
   </dns>
@@ -1944,15 +1947,16 @@ EOF
       warn "network $net exists with bridge '$have', not $BROWSEVM_BRIDGE - not touched"; return 0
     fi
     cur=$(virsh -q -c qemu:///system net-dumpxml --inactive "$net" 2>/dev/null || true)
-    if [[ $cur == *"<forwarder addr='$dns'/>"* && $cur == *"stp='off'"* && $cur == *"value='stop-dns-rebind'"* ]]; then
-      log "libvirt network $net up to date (bridge $have, DNS via $dns only, rebind answers dropped, STP off)"
+    if [[ $cur == *"<forwarder addr='$dns'/>"* && $cur == *"stp='off'"* && $cur == *"value='stop-dns-rebind'"* &&
+          $cur == *"<port isolated='yes'/>"* ]]; then
+      log "libvirt network $net up to date (bridge $have, DNS via $dns only, rebind answers dropped, guests isolated, STP off)"
     elif virsh -q -c qemu:///system net-info "$net" | grep -E '^Active: *yes' >/dev/null; then
-      warn "network $net is in use (the VM or a build): DNS / STP change not made, run this section again with the VM off"
+      warn "network $net is in use (the VM or a build): DNS / isolation / STP change not made, run this section again with the VM off"
     elif ! virsh -q -c qemu:///system net-undefine "$net" >/dev/null; then
       warn "network $net: virsh net-undefine failed, not changed"; return 0
     elif virsh -q -c qemu:///system net-define --validate "$xml" >/dev/null; then
-      log "libvirt network $net defined again: DNS via $dns only, rebind answers dropped, STP off"
-      changed "libvirt network $net (DNS upstream, rebind, STP)"
+      log "libvirt network $net defined again: DNS via $dns only, rebind answers dropped, guests isolated, STP off"
+      changed "libvirt network $net (DNS upstream, rebind, guest isolation, STP)"
     else
       # the network as it was, so the VM still starts
       printf '%s\n' "$cur" > "$xml.old"

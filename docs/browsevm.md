@@ -66,8 +66,11 @@ beta (2026-11-18).
 - DNS rebinding (OWASP): `dnsmasq:option stop-dns-rebind` drops answers with a private /
   loopback address from upstream (a public name pointed at the VPN gateway or a LAN address).
   Second layer behind hostfw's `lan4` rule
-- `stp='off'`: one VM on the bridge, no loop possible: the host's bridge code has
-  nothing to learn from BPDUs the guest sends
+- `<port isolated='yes'/>` (libvirt 6.1.0+): a guest on the bridge cannot reach another
+  guest on it, only the host (DHCP, DNS) and the NAT; holds when a second VM is ever put
+  on this network
+- `stp='off'`: guests cannot reach each other, so no loop is possible: the host's bridge
+  code has nothing to learn from BPDUs a guest sends
 - an existing network is defined again when one of these is missing (VM off; in use:
   the section warns and changes nothing)
 - Mullvad disconnected = no internet in the VM
