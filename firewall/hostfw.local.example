@@ -18,3 +18,10 @@
 #   mullvad disconnect; sudo nft list chain inet mullvad output | grep 'dport 443'; mullvad connect
 # Later changes: mullvad disconnect; sudo hostfw api-update; mullvad connect
 #vpn_api4 <address>
+#
+# Optional: more libvirt bridges kept apart like browsevm's (added to if_vm + if_vm_iso:
+# out to the tunnel only, never the LAN, another bridge or a VPN-internal address, no
+# IPv6). Names, comma separated. hostfw still lets the VMs reach the host (in_vm): close
+# that in the bridge's firewalld zone. Added at sync; to take one out: remove it here,
+# then sudo hostfw apply (reloads the ruleset) or reboot.
+#vm_iso_bridge <bridge name>

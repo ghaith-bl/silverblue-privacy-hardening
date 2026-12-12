@@ -28,6 +28,9 @@ MARK_FILE=$STATE_DIR/wg_fwmark
 # this machine's addresses (VPN resolver, VPN API): kept out of git
 LOCAL_FILE=${HOSTFW_LOCAL:-$ETC_DIR/local.conf}
 LOCAL_SETS="vpn_dns4 vpn_api4"
+# optional in local.conf: more libvirt bridges kept apart like browsevm's (if_vm + if_vm_iso)
+LOCAL_BRIDGE_KEY=vm_iso_bridge
+IFNAME_RE='^[A-Za-z0-9_.-]{1,15}$'
 IP4_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
 
 WG_IFACES=${HOSTFW_WG_IFACES:-wg0-mullvad}
@@ -207,13 +210,27 @@ PY
 
 # local.conf -> nft commands on stdout; returns 1 (and prints nothing) on any problem.
 # Lines: "<set> <ipv4>[,<ipv4>...]", "#" starts a comment. Every set in LOCAL_SETS needed.
+# Optional "vm_iso_bridge <name>[,<name>...]": each bridge added to if_vm and if_vm_iso
+# (never flushed here: hostfw.nft's own names stay; taking one out = hostfw apply).
 # Log lines never show the addresses.
 local_cmds() {
-    local file=$1 name rest ip s out="" ips
+    local file=$1 name rest ip s out="" ips br brs
     [[ -r $file ]] || { log "local: $file missing" >&2; return 1; }
     for s in $LOCAL_SETS; do out+="flush set $T $s"$'\n'; done
     while read -r name rest || [[ -n ${name:-} ]]; do
         [[ -z ${name:-} || $name == \#* ]] && continue
+        if [[ $name == "$LOCAL_BRIDGE_KEY" ]]; then
+            rest=${rest%%#*}
+            IFS=', ' read -ra brs <<< "$rest"
+            (( ${#brs[@]} )) || { log "local: no bridge for $name in $file" >&2; return 1; }
+            for br in "${brs[@]}"; do
+                [[ $br =~ $IFNAME_RE && $br != lo && " $WG_IFACES " != *" $br "* ]] ||
+                    { log "local: invalid bridge name for $name in $file" >&2; return 1; }
+                out+="add element $T if_vm { \"$br\" }"$'\n'
+                out+="add element $T if_vm_iso { \"$br\" }"$'\n'
+            done
+            continue
+        fi
         case " $LOCAL_SETS " in
             *" $name "*) ;;
             *) log "local: unknown set '$name' in $file" >&2; return 1 ;;
@@ -306,13 +323,15 @@ cmd_confirm() {
 
 cmd_sync() {
     need_root; need_table
-    local ifc mark list saved dev gw cmds
+    local ifc mark list saved dev gw cmds nb
     local marks=()
 
-    # vpn_dns4 + vpn_api4 from local.conf (one transaction: flush + add)
+    # vpn_dns4 + vpn_api4 from local.conf (one transaction: flush + add), and its
+    # isolated bridges (added to if_vm + if_vm_iso)
     if cmds=$(local_cmds "$LOCAL_FILE"); then
         "$NFT" -f - <<< "$cmds"
-        log "local: vpn_dns4, vpn_api4 loaded from $LOCAL_FILE"
+        nb=$(grep -c "^add element $T if_vm_iso " <<< "$cmds" || true)
+        log "local: vpn_dns4, vpn_api4 loaded from $LOCAL_FILE; isolated bridges from it: $nb"
     else
         log "WARNING: local.conf not loaded - vpn_dns4 / vpn_api4 unchanged (empty after apply / boot = VPN DNS and VPN API blocked)"
     fi
@@ -462,6 +481,8 @@ cmd_status() {
     echo "local.conf:    $(local_cmds "$LOCAL_FILE" >/dev/null 2>&1 && echo ok || echo "MISSING / INVALID ($LOCAL_FILE)")"
     echo "vpn_dns4:      $(set_elems vpn_dns4)"
     echo "vpn_api4:      $(set_elems vpn_api4)"
+    echo "if_vm:         $(set_elems if_vm)"
+    echo "if_vm_iso:     $(set_elems if_vm_iso)  (local.conf vm_iso_bridge adds to both)"
     echo "wg_fwmark:     $(set_elems wg_fwmark mark)"
     echo "router4:       $(set_elems router4)"
     echo "router_admin4: $(set_elems router_admin4)"
@@ -593,7 +614,7 @@ hostfw - host egress filter (nftables table inet hostfw)
   remove                     delete the runtime table
   install / uninstall        boot unit + NM dispatcher (+ /usr/local/sbin/hostfw)
 
-local.conf: this machine's addresses, not in git (firewall/hostfw.local.example)
+local.conf: this machine's addresses (+ optional isolated bridges), not in git (firewall/hostfw.local.example)
 env: HOSTFW_RULESET, HOSTFW_LOCAL, HOSTFW_WG_IFACES (wg0-mullvad)
 EOF
 }

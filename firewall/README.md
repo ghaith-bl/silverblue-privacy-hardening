@@ -46,7 +46,7 @@ hostfw-noscope.service        its unit (root, CAP_NET_ADMIN only, every 5 s)
 lan-scan-restore.service      closes the LAN port scan window at boot / from its safety timer
                               (tools/lan-scan.py --ports: Mullvad LAN setting, scan sets)
 nm-dispatcher/90-hostfw-sync  re-sync router4 (+ wg_fwmark while the tunnel is up) on network up
-hostfw.local.example         template for /etc/hostfw/local.conf (this machine's addresses)
+hostfw.local.example         template for /etc/hostfw/local.conf (this machine's addresses, optional isolated bridges)
 firewalld-cleanup.sh          drop-zone legacy rich rules (runtime, then --permanent)
 docs/rules.md                 every rule, prefix, counter (sectop contract)
 ```
@@ -61,7 +61,7 @@ Installed paths:
 /usr/local/sbin/hostfw-noscope
 /etc/systemd/system/hostfw-noscope.service         WantedBy=hostfw.service
 /etc/systemd/system/lan-scan-restore.service       WantedBy=multi-user.target
-/etc/hostfw/local.conf                             vpn_dns4, vpn_api4 (root 0600, never in git)
+/etc/hostfw/local.conf                             vpn_dns4, vpn_api4, optional vm_iso_bridge (root 0600, never in git)
 /etc/systemd/system/hostfw.service
 /etc/NetworkManager/dispatcher.d/90-hostfw-sync
 ```
@@ -239,6 +239,10 @@ Setup, settings and how it fits hostfw: [../docs/mullvad.md](../docs/mullvad.md)
 - L2 (ARP) not covered by `inet` table
 - new libvirt network / rootful containers -> add the bridge to `if_vm` + `if_trusted`
   and to `MULLVAD_VM_BRIDGES` (kvmlan section), else Mullvad blocks it
+- a new network kept apart like browsevm's (out to the tunnel only, nothing from the host):
+  `vm_iso_bridge <name>` in /etc/hostfw/local.conf + `sudo hostfw sync` adds it to `if_vm` +
+  `if_vm_iso` (not `if_trusted`: the host starts nothing to it); close the host side in that
+  bridge's firewalld zone. Out again: remove the line, `sudo hostfw apply` (or reboot)
 - `lan_allow4` needs static IPs (router DHCP reservation)
 - `router4` = current gateway only; other networks: `sync` / dispatcher
 
