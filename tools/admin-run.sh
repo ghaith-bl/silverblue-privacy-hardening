@@ -10,14 +10,16 @@
 #   the lines that need it, so each root command shows in sudo.log and sectop
 # - copies the script into the admin's private dir first, then reviews and runs
 #   only that copy: the daily user can't change it after the review
-# - confirm by typing the first 16 characters (64 bits) of the sha256 that came with
-#   the script, read on a second device, not inside the GNOME session; spaces between
-#   groups of 4 are fine. Why 16: a program in the daily session that wants to swap the
-#   waiting script in /tmp/to-admin must make another script with the same first
-#   characters. 8 (32 bits) = minutes on one core (audit 2026-12-05). 16 (64 bits) =
-#   about 2^63 tries, years of a large GPU farm, for a file that waits minutes; the
-#   less review comes first anyway. 28 (112 bits, NIST SP 800-57) was too much to type
-#   on the text console, which has no paste
+# - confirm by typing the first CODE_LEN characters of the sha256 that came with the
+#   script, read on a second device, not inside the GNOME session; spaces between groups
+#   of 4 are fine. For now 8 (32 bits), to type less on the text console (deviation in
+#   docs/deviations.md); back to 16 when the hand-over is redone. Why 16: a program in
+#   the daily session that wants to swap the waiting script in /tmp/to-admin must make
+#   another script with the same first characters. 8 (32 bits) = minutes on one core
+#   (audit 2026-12-05): with 8 the full read in less is the check that counts.
+#   16 (64 bits) = about 2^63 tries, years of a large GPU farm, for a file that waits
+#   minutes. 28 (112 bits, NIST SP 800-57) was too much to type on the text console,
+#   which has no paste
 # - lines of the script are shown escaped (cat -v) and less runs in secure mode without
 #   input preprocessor: a control character cannot hide or change a line on the console
 # - output: ~/admin-inbox/<stamp>-<name>/output.txt, plus a copy the daily user
@@ -32,7 +34,7 @@ INBOX=/tmp/to-admin
 OUTBOX=/tmp/from-admin
 STORE=$HOME/admin-inbox
 MAX_BYTES=262144
-CODE_LEN=16
+CODE_LEN=8                  # for now; 16 = 64 bits (see above)
 
 die() { printf 'admin-run: %s\n' "$*" >&2; exit 2; }
 

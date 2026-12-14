@@ -244,8 +244,9 @@ else. Root stays locked.
   (scripts, clones, results) stay writable. Not covered: a process the script left
   running, the admin's clones ([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md))
 - Host changes: one script per step, handed over in `/tmp/to-admin` and run with
-  `tools/admin-run.sh <step>.sh` on tty3 (shows the script, asks for the first 16
-  characters of its sha256, sudo per line, output copy in `/tmp/from-admin`).
+  `tools/admin-run.sh <step>.sh` on tty3 (shows the script, asks for the first 8
+  characters of its sha256 for now, 16 later, sudo per line, output copy in
+  `/tmp/from-admin`).
 
 ## Tools
 
