@@ -1,0 +1,23 @@
+# Forward-secure seal of what the journal files and the audit logs got since the last seal
+# (/usr/local/sbin/logseal: Schneier-Kelsey key chain, the first key only on an offline
+# drive). Installed by harden-workstation.sh logseal; run by logseal.timer. Does nothing
+# before `sudo logseal init <folder on the drive>`.
+[Unit]
+Description=Seal the logs (forward-secure)
+Documentation=file:///usr/local/sbin/logseal
+After=local-fs.target systemd-journald.service auditd.service
+ConditionPathExists=/var/lib/logseal/key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/logseal seal
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+TimeoutStartSec=10min
+# No ProtectSystem / ReadWritePaths (bind mounts by PID 1: SELinux mounton denials on this
+# host, see aidecheck.service). Root reads its own files (journal, audit logs, its state):
+# no DAC override; the cgroup filter blocks every IP packet; no privilege gain on exec.
+NoNewPrivileges=yes
+IPAddressDeny=any
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH

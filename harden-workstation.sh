@@ -132,7 +132,7 @@ fi
 
 # created by the first backup of a run only: a run that replaces nothing leaves no folder
 BACKUP_ROOT="/var/backups/hardening/$(date +%Y%m%d-%H%M%S)"
-SECTIONS=(sysctl modules coredump journald gnome sudo pam pwage su accounts services guesttools loopback cron sshd auditd audit-rules perms mic netprivacy mullvad kvmlan browsevm svirt usbguard appunit time autoupdate kargs homelock ids integrity)
+SECTIONS=(sysctl modules coredump journald gnome sudo pam pwage su accounts services guesttools loopback cron sshd auditd audit-rules perms mic netprivacy mullvad kvmlan browsevm svirt usbguard appunit time autoupdate kargs homelock ids logseal integrity)
 CUR_SECTION=""      # the section running now (error report, change list)
 CHANGE_LOG=""       # file: one line "<section> TAB <what>" per change (pipelines run
                     # functions in a subshell: a variable would lose their changes)
@@ -2686,6 +2686,33 @@ sec_homelock() {
   fi
 }
 
+## Not CIS (NIST SP 800-92: protect the integrity of the logs): forward-secure seals of the
+## journal files and the audit logs. Fedora's systemd has no journal sealing
+## (built without gcrypt) and there is no second machine to send the logs to, so
+## /usr/local/sbin/logseal does what Schneier and Kelsey describe (ACM TISSEC 1999): every
+## 15 min (logseal.timer) a MAC under the key K_i over what the logs got since the seal
+## before, then K_(i+1) = SHA-256(K_i) and K_i overwritten. K_0 only on an offline drive:
+## root later cannot remake an earlier seal, a changed sealed part shows in
+## `sudo logseal verify <folder on the drive>`. The chain starts by hand:
+## `sudo logseal init <folder on the drive>` (the drive mounted by root on the text console,
+## unplugged right after). Before that the timer finds no key and does nothing.
+sec_logseal() {
+  local src f tool=/usr/local/sbin/logseal c0
+  src="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/integrity"
+  for f in logseal logseal.service logseal.timer; do
+    [[ -f $src/$f ]] || die "$src/$f missing (run from the repo)"
+  done
+  c0=$(section_changes)
+  write_file "$tool" 0755 < "$src/logseal"
+  write_file /etc/systemd/system/logseal.service 0644 < "$src/logseal.service"
+  write_file /etc/systemd/system/logseal.timer 0644 < "$src/logseal.timer"
+  (( $(section_changes) == c0 )) || systemctl daemon-reload
+  enable_unit logseal.timer now || warn "enable logseal.timer failed: no seals"
+  if [[ ! -e /var/lib/logseal/key ]]; then
+    log "no seal chain yet: sudo logseal init <folder on the offline drive> (README, logseal)"
+  fi
+}
+
 ## Not CIS here, CIS for the scanner: AIDE (CIS "AIDE installed", "filesystem integrity
 ## regularly checked"; scap-security-guide aide_*) + the root drift check (review
 ## 2026-11-17, D-U1; scope 2026-11-22). Package layered by hand first (rpm-ostree install
@@ -3085,6 +3112,7 @@ run_sections() {
       autoupdate)  sec_autoupdate ;;
       kargs)       sec_kargs ;;
       homelock)    sec_homelock ;;
+      logseal)     sec_logseal ;;
       integrity)   sec_integrity ;;
       ids)         sec_ids ;;
       *)           warn "unknown section: $s" ;;

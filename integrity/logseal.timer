@@ -1,0 +1,11 @@
+# logseal.service every 15 minutes (installed by harden-workstation.sh logseal)
+[Unit]
+Description=Seal the logs every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

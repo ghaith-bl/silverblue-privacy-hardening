@@ -1,0 +1,341 @@
+#
+# tests for integrity/logseal (forward-secure log seals): the export parser, the key chain,
+# a found change in a sealed journal entry / audit byte / seal, a removed seal up to a
+# checkpoint, a power cut between the steps of a seal, audit rotation, gone journal files;
+# the unit, timer and section agree with the tool. Temp dirs and a fake journalctl only
+# (stdlib, no root).
+#
+#   python3 -I -B -m unittest discover -s tests
+#
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.path.join(HERE, 'integrity', 'logseal')
+UNIT = os.path.join(HERE, 'integrity', 'logseal.service')
+TIMER = os.path.join(HERE, 'integrity', 'logseal.timer')
+SCRIPT = os.path.join(HERE, 'harden-workstation.sh')
+README = os.path.join(HERE, 'README.md')
+
+FAKE_JOURNALCTL = r'''#!{python} -I
+# fake journalctl: --file F -o export [--after-cursor C]; the entries come from F.json
+import json, sys
+a = sys.argv[1:]
+path = a[a.index("--file") + 1]
+after = a[a.index("--after-cursor") + 1] if "--after-cursor" in a else None
+with open(path + ".json") as f:
+    entries = json.load(f)
+start = 0
+if after is not None:
+    curs = [e["__CURSOR"] for e in entries]
+    if after not in curs:
+        sys.stderr.write("Failed to seek to cursor\n")
+        sys.exit(1)
+    start = curs.index(after) + 1
+out = sys.stdout.buffer
+for e in entries[start:]:
+    for k, v in e.items():
+        b = v.encode()
+        if "\n" in v:
+            out.write(k.encode() + b"\n" + len(b).to_bytes(8, "little") + b + b"\n")
+        else:
+            out.write(k.encode() + b"=" + b + b"\n")
+    out.write(b"\n")
+'''
+
+
+def load_tool():
+    loader = importlib.machinery.SourceFileLoader('logseal', TOOL)
+    spec = importlib.util.spec_from_loader('logseal', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.L = L = load_tool()
+        L.STATE_DIR = os.path.join(t, 'state')
+        L.JOURNAL_DIR = os.path.join(t, 'journal')
+        L.AUDIT_DIR = os.path.join(t, 'audit')
+        L.JOURNALCTL = os.path.join(t, 'journalctl')
+        L.CHATTR = shutil.which('true') or '/bin/true'
+        L._other_device = lambda a, b: True
+        L.say = lambda msg: None
+        self.jdir = os.path.join(L.JOURNAL_DIR, '0123456789abcdef0123456789abcdef')
+        self.drive = os.path.join(t, 'drive')
+        for d in (self.jdir, L.AUDIT_DIR, self.drive):
+            os.makedirs(d)
+        with open(L.JOURNALCTL, 'w') as f:
+            f.write(FAKE_JOURNALCTL.replace('{python}', sys.executable))
+        os.chmod(L.JOURNALCTL, 0o755)
+        self.seq = 0
+        self.add_file('system.journal', 'aa' * 16)
+        self.add_entries('system.journal', 3)
+        self.audit('audit.log', 3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # a journal file: the header the tool reads (signature, file id) + its entries as JSON
+    def add_file(self, name, fid_hex):
+        p = os.path.join(self.jdir, name)
+        with open(p, 'wb') as f:
+            f.write(b'LPKSHHRH' + bytes(16) + bytes.fromhex(fid_hex) + bytes(64))
+        with open(p + '.json', 'w') as f:
+            json.dump([], f)
+        return p
+
+    def entries(self, name):
+        with open(os.path.join(self.jdir, name) + '.json') as f:
+            return json.load(f)
+
+    def set_entries(self, name, entries):
+        with open(os.path.join(self.jdir, name) + '.json', 'w') as f:
+            json.dump(entries, f)
+
+    def add_entries(self, name, n, t_us=None):
+        es = self.entries(name)
+        for _ in range(n):
+            self.seq += 1
+            es.append({'__CURSOR': f's=x;i={self.seq:x}', '__REALTIME_TIMESTAMP':
+                       str(t_us if t_us is not None else int(time.time() * 1e6) + self.seq),
+                       '__SEQNUM': str(self.seq), '_PID': str(100 + self.seq),
+                       'MESSAGE': f'line {self.seq}', 'BIN': f'two\nlines {self.seq}'})
+        self.set_entries(name, es)
+
+    def audit(self, name, n):
+        with open(os.path.join(self.L.AUDIT_DIR, name), 'ab') as f:
+            for _ in range(n):
+                self.seq += 1
+                f.write(f'type=SYSCALL msg=audit({1797000000 + self.seq}.000:{self.seq}): x=1\n'.encode())
+
+    def init(self):
+        os.makedirs(self.L.STATE_DIR, mode=0o700, exist_ok=True)
+        return self.L.cmd_init(self.drive)
+
+    def k0(self, chain):
+        return self.L.key_read(os.path.join(self.drive, 'logseal', chain, 'k0'))
+
+    def problems(self, quick=False):
+        return self.L.verify(self.drive, quick=quick)[0]
+
+
+class TestFormat(Base):
+    def test_export_parser_text_and_binary(self):
+        import io
+        data = (b'A=1\nMESSAGE=hi=there\nBIN\n' + (5).to_bytes(8, 'little') + b'x\ny z\n\n'
+                b'A=2\n')
+        got = list(self.L.export_entries(io.BytesIO(data)))
+        self.assertEqual(got, [[(b'A', b'1'), (b'MESSAGE', b'hi=there'), (b'BIN', b'x\ny z')],
+                               [(b'A', b'2')]])
+
+    def test_digest_ignores_cursor_seqnum_and_order(self):
+        import hashlib
+        a, b = hashlib.sha256(), hashlib.sha256()
+        self.L.entry_digest(a, [(b'__CURSOR', b's=1'), (b'MESSAGE', b'm'), (b'_PID', b'1')])
+        self.L.entry_digest(b, [(b'_PID', b'1'), (b'__SEQNUM', b'9'), (b'MESSAGE', b'm'),
+                                (b'__CURSOR', b's=2')])
+        self.assertEqual(a.hexdigest(), b.hexdigest())
+
+    def test_key_chain_moves_and_k0_leaves_the_machine(self):
+        chain = self.init()
+        _, k0 = self.k0(chain)
+        i, k = self.L.key_read(os.path.join(self.L.STATE_DIR, 'key'))
+        self.assertEqual(i, 1)
+        self.assertEqual(k, self.L.evolve(k0))
+        self.assertNotIn(k0.hex(), read(os.path.join(self.L.STATE_DIR, 'key')))
+        self.assertEqual(os.stat(os.path.join(self.L.STATE_DIR, 'key')).st_mode & 0o777, 0o600)
+
+
+class TestVerify(Base):
+    def test_clean_chain_checks_out(self):
+        self.init()
+        self.add_entries('system.journal', 2)
+        self.audit('audit.log', 2)
+        rec = self.L.seal()
+        self.assertEqual((rec['i'], len(rec['journal']), len(rec['audit'])), (1, 1, 1))
+        self.assertEqual(rec['journal'][0]['n'], 2)
+        self.L.seal()                                    # nothing new: an empty seal
+        self.assertEqual(self.problems(), [])
+
+    def test_changed_audit_byte_found(self):
+        self.init()
+        p = os.path.join(self.L.AUDIT_DIR, 'audit.log')
+        with open(p, 'r+b') as f:
+            f.seek(-5, os.SEEK_END)
+            f.write(b'2')
+        self.assertTrue(any('audit log audit.log' in x and 'changed' in x for x in self.problems()))
+
+    def test_changed_journal_entry_found(self):
+        self.init()
+        es = self.entries('system.journal')
+        es[1]['MESSAGE'] = 'something else'
+        self.set_entries('system.journal', es)
+        self.assertTrue(any('entries changed' in x for x in self.problems()))
+
+    def test_removed_journal_entry_found(self):
+        self.init()
+        es = self.entries('system.journal')
+        del es[1]
+        self.set_entries('system.journal', es)
+        self.assertTrue(any('entries changed' in x for x in self.problems()))
+
+    def test_seal_remade_with_the_current_key_is_found(self):
+        self.init()
+        self.audit('audit.log', 1)
+        self.L.seal()
+        seals = os.path.join(self.L.STATE_DIR, 'seals.jsonl')
+        lines = read(seals).splitlines()
+        rec = json.loads(lines[1])
+        rec['audit'] = []                                 # hide the new audit line
+        _, k_now = self.L.key_read(os.path.join(self.L.STATE_DIR, 'key'))
+        rec['tag'] = self.L.tag_of(k_now, rec)            # root has only the current key
+        lines[1] = json.dumps(rec)
+        with open(seals, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        probs = self.problems(quick=True)
+        self.assertTrue(any(x.startswith('seal 1: tag wrong') for x in probs), probs)
+
+    def test_removed_seals_found_up_to_the_checkpoint(self):
+        self.init()                                       # checkpoint 0
+        self.L.seal()
+        self.L.checkpoint(self.drive)                     # checkpoint 1
+        self.L.seal()
+        seals = os.path.join(self.L.STATE_DIR, 'seals.jsonl')
+        lines = read(seals).splitlines()
+        with open(seals, 'w') as f:
+            f.write(lines[0] + '\n')
+        probs = self.problems(quick=True)
+        self.assertTrue(any('checkpoint 1' in x and 'removed' in x for x in probs), probs)
+
+    def test_power_cut_after_the_seal_before_the_state(self):
+        self.init()
+        st_path = os.path.join(self.L.STATE_DIR, 'state.json')
+        key_path = os.path.join(self.L.STATE_DIR, 'key')
+        st0, key0 = read(st_path), read(key_path)
+        self.audit('audit.log', 1)
+        self.L.seal()
+        with open(st_path, 'w') as f:                     # state and key never written
+            f.write(st0)
+        with open(key_path, 'w') as f:
+            f.write(key0)
+        self.audit('audit.log', 1)
+        rec = self.L.seal()
+        self.assertEqual(rec['i'], 2)
+        self.assertEqual(self.problems(), [])
+
+    def test_power_cut_after_the_state_before_the_key(self):
+        self.init()
+        key_path = os.path.join(self.L.STATE_DIR, 'key')
+        key0 = read(key_path)
+        self.L.seal()
+        with open(key_path, 'w') as f:                    # key not moved on
+            f.write(key0)
+        self.L.seal()
+        self.assertEqual(self.problems(), [])
+
+    def test_key_ahead_of_the_seals_refused(self):
+        chain = self.init()
+        _, k0 = self.k0(chain)
+        key_path = os.path.join(self.L.STATE_DIR, 'key')
+        with open(key_path, 'wb') as f:
+            f.write(self.L.key_line(7, k0))
+        with self.assertRaises(self.L.Error):
+            self.L.seal()
+
+    def test_audit_rotation_keeps_the_seals_valid(self):
+        self.init()
+        a = os.path.join(self.L.AUDIT_DIR, 'audit.log')
+        os.rename(a, a + '.1')
+        self.audit('audit.log', 2)
+        rec = self.L.seal()
+        self.assertEqual([p['file'] for p in rec['audit']], ['audit.log'])
+        self.assertEqual(self.problems(), [])
+
+    def test_gone_journal_file_old_is_info_recent_is_a_problem(self):
+        self.add_file('user-1000.journal', 'bb' * 16)
+        self.add_entries('user-1000.journal', 2, t_us=int((time.time() - 40 * 86400) * 1e6))
+        self.add_file('user-1001.journal', 'cc' * 16)
+        self.add_entries('user-1001.journal', 2)
+        self.init()
+        for n in ('user-1000.journal', 'user-1001.journal'):
+            os.unlink(os.path.join(self.jdir, n))
+        probs, infos = self.L.verify(self.drive)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn('user-1001.journal gone', probs[0])
+        self.assertTrue(any('gone by age (retention / rotation): 1' in x for x in infos), infos)
+
+    def test_journal_file_renamed_on_rotation_still_checks(self):
+        self.init()
+        os.rename(os.path.join(self.jdir, 'system.journal'), os.path.join(self.jdir, 'system-old.journal'))
+        os.rename(os.path.join(self.jdir, 'system.journal.json'), os.path.join(self.jdir, 'system-old.journal.json'))
+        self.add_file('system.journal', 'dd' * 16)
+        self.add_entries('system.journal', 1)
+        self.L.seal()
+        self.assertEqual(self.problems(), [])
+
+    def test_init_twice_refused_new_keeps_the_old_seals(self):
+        old = self.init()
+        with self.assertRaises(self.L.Error):
+            self.init()
+        os.makedirs(self.L.STATE_DIR, exist_ok=True)
+        new = self.L.cmd_init(self.drive, new=True)
+        self.assertNotEqual(old, new)
+        self.assertTrue(os.path.isfile(os.path.join(self.L.STATE_DIR, f'old-{old}', 'seals.jsonl')))
+        self.assertEqual(self.problems(), [])
+
+    def test_init_refuses_a_folder_on_this_disk(self):
+        self.L._other_device = lambda a, b: False
+        with self.assertRaises(self.L.Error):
+            self.init()
+
+    def test_status_after_a_seal(self):
+        self.init()
+        self.assertEqual(self.L.status(), 0)
+
+
+class TestUnits(unittest.TestCase):
+    def setUp(self):
+        self.L = load_tool()
+
+    def test_unit_runs_the_installed_tool_only_with_a_key(self):
+        u = read(UNIT)
+        self.assertIn('ExecStart=/usr/local/sbin/logseal seal\n', u)
+        self.assertIn(f'ConditionPathExists={self.L.STATE_DIR}/key\n', u)
+        self.assertIn('IPAddressDeny=any\n', u)
+        self.assertNotRegex(u, r'(?m)^ProtectSystem=')
+
+    def test_timer_matches_the_interval(self):
+        t = read(TIMER)
+        m = re.search(r'(?m)^OnUnitActiveSec=(\d+)min$', t)
+        self.assertTrue(m)
+        self.assertEqual(int(m.group(1)) * 60, self.L.INTERVAL)
+
+    def test_section_installs_it_before_the_aide_baseline(self):
+        s = read(SCRIPT)
+        secs = re.search(r'(?m)^SECTIONS=\(([^)]*)\)', s).group(1).split()
+        self.assertLess(secs.index('logseal'), secs.index('integrity'))
+        self.assertIn('      logseal)     sec_logseal ;;', s)
+        self.assertIn('write_file "$tool" 0755 < "$src/logseal"', s)
+        self.assertIn('tool=/usr/local/sbin/logseal', s)
+        self.assertIn('| `logseal`     |', read(README))
+
+
+if __name__ == '__main__':
+    unittest.main()

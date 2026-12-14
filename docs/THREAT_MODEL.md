@@ -135,7 +135,7 @@ studying, testing and adding, and this page changes with it.
 | A5 | service providers, data brokers: linking identities | partly: separate profiles, fingerprint-resistant browsers; a login links sessions whatever the network does |
 | A6 | a thief, laptop powered off | yes: full-disk encryption, strong passphrase parameters |
 | A7 | repeated physical access (evil maid) | partly: firmware and GRUB passwords, USBGuard, IOMMU; the initramfs is not signed (risks below) |
-| A8 | an attacker with root | detection only, best effort: logs live on the same disk, root can delete them |
+| A8 | an attacker with root | detection only, best effort: logs live on the same disk, root can delete them; sealed every 15 min (logseal): a change to a part sealed before shows when checked with the key on the offline drive |
 
 Beyond what any workstation config can stop (a limit of the tool, not a statement about
 anyone): hardware / firmware implants, an exploit chain made for this one machine,
@@ -149,6 +149,7 @@ Tor, Qubes and Tails list the same kind of limits.
 | coredump | secrets in crash dumps (A2, A8) |
 | journald, auditd, audit-rules (+ sectop) | detection (A8); keeping logs is a G1 cost |
 | ids (+ sectop) | detection (A3 on the LAN: scans, rogue DHCP, known exploits; A1 in a VM that turned bad); never blocks |
+| logseal | detection (A8): forward-secure seals of the journal and audit logs; a change to a sealed part, or a removed seal up to the last checkpoint, shows in `logseal verify` (the first key lives on an offline drive) |
 | integrity (+ sectop) | detection (A8, A7): any changed file in /etc, /boot, root's scripts, crontabs stays yellow until I accept it; an initramfs that is not the image's copy |
 | gnome | a person at an unlocked laptop; media that start by themselves |
 | sudo, su, pam, accounts | A2 reaching the admin / root; guessing at the lock screen |

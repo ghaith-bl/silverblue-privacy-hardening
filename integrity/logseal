@@ -1,0 +1,676 @@
+#!/usr/bin/python3 -IB
+"""logseal - forward-secure seals of the system logs (journal files, audit logs).
+
+Fedora's systemd has no journal sealing (built without gcrypt: journalctl --setup-keys
+says "Compiled without forward-secure sealing support"), and there is no second machine
+to send the logs to. This is the scheme of Schneier and Kelsey (ACM TISSEC 1999): every
+seal is a MAC under the key K_i over what the logs got since the seal before; then
+K_(i+1) = SHA-256(label, K_i) and K_i is overwritten. K_0 exists only on an offline
+drive. Root on this machine later holds only the current key: it cannot make a valid
+seal for an earlier part, so a changed log part that was sealed before, or a changed
+seal, shows when the chain is checked with K_0.
+
+  logseal init <dir> [--new]  new chain: K_0 to <dir>/logseal/<chain>/k0 (a folder on the
+                              offline drive, mounted by root), first seal of all logs there
+                              are now, a checkpoint. --new: the old chain's seals move to
+                              /var/lib/logseal/old-<chain> (verify them with its own drive file)
+  logseal seal                seal what was added (logseal.timer, every 15 min)
+  logseal checkpoint <dir>    the newest seal (number, tag) to the drive: a seal removed
+                              later, up to that one, shows
+  logseal verify <dir> [--quick]
+                              the chain against K_0, the drive's checkpoints, and every
+                              sealed part against the logs now (--quick: chain only); then a
+                              checkpoint. Exit 0 all good, 1 a problem, 2 error
+  logseal status              chain, seals, last seal; exit 1 if the last seal is old
+
+Sealed: journal files (/var/log/journal/*/*.journal and *.journal~), per file the entries
+after its last sealed cursor (journalctl --file -o export; every field but the cursor /
+seqnum pseudo fields, sorted: the same entry always hashes the same); audit logs
+(/var/log/audit/audit.log*), per file (inode + its first line) the bytes up to the last
+full line. A file that went away: the journal's retention (MaxRetentionSec) or auditd's
+rotation (num_logs) removes old files, so a gone part older than that is reported, not
+failed.
+Limits (docs/THREAT_MODEL.md, A8): what root writes before the next seal (up to 15 min) is
+sealed as if it were real; seals after the last checkpoint can be removed unseen; verify
+runs on this machine (the drive's K_0 is read here: do it from a clean boot). Seals add
+evidence; they do not stop root from deleting logs.
+The key file is rewritten in place, same size (no copy-on-write: chattr +C on its folder
+on btrfs), so the old key's bytes are not left in a new block.
+"""
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+
+STATE_DIR = "/var/lib/logseal"
+JOURNAL_DIR = "/var/log/journal"
+AUDIT_DIR = "/var/log/audit"
+JOURNALCTL = "/usr/bin/journalctl"
+CHATTR = "/usr/bin/chattr"
+INTERVAL = 900                  # s between seals (logseal.timer)
+RETENTION = 31 * 86400          # journal files older than this may be gone (MaxRetentionSec=1month)
+LABEL = b"logseal-evolve-v1\0"
+SKIP = {b"__CURSOR", b"__SEQNUM", b"__SEQNUM_ID"}    # pseudo fields: not stored as they print
+DRIVE_SUB = "logseal"
+ZERO = "0" * 64
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
+CHUNK = 1 << 20
+
+
+class Error(Exception):
+    pass
+
+
+def say(msg):
+    print(f"logseal: {msg}", flush=True)
+
+
+def short(path):
+    """a file name for output: the basename, long hex ids cut (machine / boot ids)"""
+    return re.sub(r"[0-9a-f]{32}", "<id>", os.path.basename(path))
+
+
+def paths():
+    return {"key": os.path.join(STATE_DIR, "key"), "state": os.path.join(STATE_DIR, "state.json"),
+            "seals": os.path.join(STATE_DIR, "seals.jsonl"), "lock": os.path.join(STATE_DIR, "lock")}
+
+
+# --- keys ------------------------------------------------------------------------------
+
+def evolve(k):
+    return hashlib.sha256(LABEL + k).digest()
+
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def tag_of(k, rec):
+    return hmac.new(k, canon({x: rec[x] for x in rec if x != "tag"}), hashlib.sha256).hexdigest()
+
+
+def key_line(i, k):
+    return f"{i:012d} {k.hex()}\n".encode()
+
+
+def key_read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        data = os.read(fd, 200)
+    finally:
+        os.close(fd)
+    m = re.fullmatch(rb"(\d{12}) ([0-9a-f]{64})\n", data)
+    if not m:
+        raise Error(f"{short(path)}: not a key file")
+    return int(m.group(1)), bytes.fromhex(m.group(2).decode())
+
+
+def key_create(path, i, k):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, key_line(i, k))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def key_overwrite(path, i, k):
+    """same size at the same place: no new block keeps the old key"""
+    line = key_line(i, k)
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.fstat(fd).st_size != len(line):
+            raise Error("key file has an unexpected size")
+        if os.pwrite(fd, line, 0) != len(line):
+            raise Error("short write of the key")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# --- journal ---------------------------------------------------------------------------
+
+def export_entries(stream):
+    """journalctl -o export -> one list of (name, value) per entry (text and binary fields)"""
+    fields = []
+    while True:
+        line = stream.readline()
+        if not line:
+            if fields:
+                yield fields
+            return
+        if line == b"\n":
+            if fields:
+                yield fields
+            fields = []
+            continue
+        if b"=" in line:
+            name, _, value = line.partition(b"=")
+            fields.append((name, value[:-1] if value.endswith(b"\n") else value))
+        else:
+            size = int.from_bytes(stream.read(8), "little")
+            value = stream.read(size)
+            if len(value) != size or stream.read(1) != b"\n":
+                raise Error("journal export cut off in a binary field")
+            fields.append((line.rstrip(b"\n"), value))
+
+
+def entry_digest(h, fields):
+    kept = sorted((n, v) for n, v in fields if n not in SKIP)
+    h.update(b"E" + len(kept).to_bytes(4, "big"))
+    for n, v in kept:
+        h.update(len(n).to_bytes(4, "big") + n + len(v).to_bytes(8, "big") + v)
+
+
+def journal_range(path, after=None, until=None):
+    """entries of one file after the cursor `after` (None: from its start) up to and
+    including `until` (None: to its end) -> n, sha256, last cursor, last realtime (us),
+    whether `until` was reached"""
+    cmd = [JOURNALCTL, "--file", path, "-o", "export", "--no-pager", "-q"]
+    if after:
+        cmd += ["--after-cursor", after]
+    h = hashlib.sha256()
+    n, last, t1, reached = 0, None, None, until is None
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+    try:
+        for fields in export_entries(p.stdout):
+            entry_digest(h, fields)
+            n += 1
+            d = dict(fields)
+            last = d.get(b"__CURSOR", b"").decode("ascii", "replace")
+            rt = d.get(b"__REALTIME_TIMESTAMP", b"")
+            t1 = int(rt) if rt.isdigit() else t1
+            if until is not None and last == until:
+                reached = True
+                break
+    finally:
+        if until is not None and reached:
+            p.kill()
+        p.stdout.close()
+        err = p.stderr.read().decode("utf-8", "replace").strip()
+        p.stderr.close()
+        rc = p.wait()
+    if rc != 0 and not (until is not None and reached):
+        raise Error(f"journalctl exit {rc}: {err[:200]}")
+    return n, h.hexdigest(), last, t1, reached
+
+
+def journal_file_id(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        head = os.pread(fd, 40, 0)
+    finally:
+        os.close(fd)
+    if len(head) < 40 or head[:8] != b"LPKSHHRH":
+        return None
+    return head[24:40].hex()
+
+
+def journal_files():
+    out = {}
+    if not os.path.isdir(JOURNAL_DIR):
+        return out
+    for d in sorted(os.listdir(JOURNAL_DIR)):
+        dp = os.path.join(JOURNAL_DIR, d)
+        if os.path.islink(dp) or not os.path.isdir(dp):
+            continue
+        for f in sorted(os.listdir(dp)):
+            if f.endswith(".journal") or f.endswith(".journal~"):
+                p = os.path.join(dp, f)
+                fid = journal_file_id(p)
+                if fid:
+                    out[fid] = p
+    return out
+
+
+# --- audit logs ------------------------------------------------------------------------
+
+def audit_files():
+    """identity (dev:inode:first line) -> (path, size); auditd renames on rotation"""
+    out = {}
+    if not os.path.isdir(AUDIT_DIR):
+        return out
+    for f in sorted(os.listdir(AUDIT_DIR)):
+        if not re.fullmatch(r"audit\.log(\.\d+)?", f):
+            continue
+        p = os.path.join(AUDIT_DIR, f)
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            first = os.pread(fd, 8192, 0)
+        finally:
+            os.close(fd)
+        nl = first.find(b"\n")
+        if nl < 0:
+            continue                                     # no full line yet
+        ident = f"{st.st_dev}:{st.st_ino}:{hashlib.sha256(first[:nl + 1]).hexdigest()[:16]}"
+        out[ident] = (p, st.st_size)
+    return out
+
+
+def bytes_hash(path, start, end):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = end - start
+        while left > 0:
+            b = f.read(min(CHUNK, left))
+            if not b:
+                raise Error(f"{short(path)}: ends before byte {end}")
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
+
+
+def last_newline(path, start, size):
+    """offset after the last newline in [start, size), or start"""
+    with open(path, "rb") as f:
+        pos = size
+        while pos > start:
+            step = min(65536, pos - start)
+            f.seek(pos - step)
+            b = f.read(step)
+            i = b.rfind(b"\n")
+            if i >= 0:
+                return pos - step + i + 1
+            pos -= step
+    return start
+
+
+# --- state and seals -------------------------------------------------------------------
+
+def state_load():
+    with open(paths()["state"], encoding="utf-8") as f:
+        return json.load(f)
+
+
+def state_save(st):
+    p = paths()["state"]
+    tmp = p + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, canon(st) + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+    dfd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def seals_load(path=None):
+    out = []
+    with open(path or paths()["seals"], encoding="utf-8") as f:
+        for n, line in enumerate(f):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                out.append({"bad_line": n})
+    return out
+
+
+def seals_last():
+    """the newest seal (the file's last line) without reading it all"""
+    with open(paths()["seals"], "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - (4 << 20)))
+        lines = f.read().splitlines()
+    return [json.loads(lines[-1])] if lines else []
+
+
+def seal_append(rec):
+    fd = os.open(paths()["seals"], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.write(fd, canon(rec) + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class Lock:
+    def __enter__(self):
+        self.fd = os.open(paths()["lock"], os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        os.close(self.fd)
+
+
+def _recover(st, recs):
+    """a seal written, the state not (power cut between the two): the state from it"""
+    if not recs or "i" not in recs[-1] or recs[-1]["i"] < st["i"]:
+        return st
+    last = recs[-1]
+    if last["i"] != st["i"] or last.get("chain") != st["chain"]:
+        raise Error(f"seals ({last.get('i')}) and state ({st['i']}) disagree: logseal verify")
+    for part in last.get("journal", []):
+        st["journal"][part["fid"]] = {"path": st["journal"].get(part["fid"], {}).get("path", ""),
+                                      "cursor": part["to"]}
+    for part in last.get("audit", []):
+        st["audit"][part["id"]] = {"path": st["audit"].get(part["id"], {}).get("path", ""),
+                                   "off": part["to"]}
+    st["i"], st["prev"] = last["i"] + 1, last["tag"]
+    return st
+
+
+def seal(verbose=False):
+    """one seal of everything added since the last one -> the record"""
+    p = paths()
+    st = _recover(state_load(), seals_last())
+    ki, k = key_read(p["key"])
+    if ki > st["i"]:
+        raise Error(f"key ({ki}) is ahead of the seals ({st['i']}): logseal verify")
+    while ki < st["i"]:                     # the key not yet moved on (power cut): move it
+        k, ki = evolve(k), ki + 1
+    rec = {"v": 1, "chain": st["chain"], "i": st["i"], "t": int(time.time()), "prev": st["prev"],
+           "journal": [], "audit": [], "notes": []}
+    jnow = journal_files()
+    for fid in sorted(jnow):
+        path = jnow[fid]
+        old = st["journal"].get(fid)
+        after = old["cursor"] if old else None
+        try:
+            n, h, last, t1, _ = journal_range(path, after)
+        except Error as e:
+            rec["notes"].append(f"journal {fid}: {e}")
+            continue
+        if n:
+            rec["journal"].append({"fid": fid, "file": os.path.basename(path), "from": after,
+                                   "to": last, "n": n, "h": h, "t1": t1})
+            st["journal"][fid] = {"path": path, "cursor": last}
+            if verbose:
+                say(f"  journal {short(path)}: {n} entries")
+        elif old:
+            old["path"] = path
+    for fid in sorted(set(st["journal"]) - set(jnow)):
+        rec["notes"].append(f"journal file gone: {fid} ({os.path.basename(st['journal'][fid]['path'])})")
+        del st["journal"][fid]
+    anow = audit_files()
+    for ident in sorted(anow):
+        path, size = anow[ident]
+        old = st["audit"].get(ident)
+        start = old["off"] if old else 0
+        if size < start:
+            rec["notes"].append(f"audit file shorter than sealed: {os.path.basename(path)} {size} < {start}")
+            start = 0
+        end = last_newline(path, start, size)
+        if end > start:
+            rec["audit"].append({"id": ident, "file": os.path.basename(path), "from": start, "to": end,
+                                 "h": bytes_hash(path, start, end)})
+            if verbose:
+                say(f"  audit {os.path.basename(path)}: {end - start} bytes")
+        st["audit"][ident] = {"path": path, "off": end}
+    for ident in sorted(set(st["audit"]) - set(anow)):
+        rec["notes"].append(f"audit file gone: {os.path.basename(st['audit'][ident]['path'])}")
+        del st["audit"][ident]
+    rec["tag"] = tag_of(k, rec)
+    seal_append(rec)
+    st["i"], st["prev"] = rec["i"] + 1, rec["tag"]
+    state_save(st)
+    key_overwrite(p["key"], st["i"], evolve(k))
+    return rec
+
+
+# --- the drive -------------------------------------------------------------------------
+
+def _other_device(a, b):
+    return os.stat(a).st_dev != os.stat(b).st_dev
+
+
+def drive_dir(base, chain):
+    return os.path.join(base, DRIVE_SUB, chain)
+
+
+def write_new(path, data, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def checkpoint(base):
+    st = state_load()
+    recs = seals_load()
+    if not recs:
+        raise Error("no seal yet")
+    last = recs[-1]
+    d = drive_dir(base, st["chain"])
+    if not os.path.isfile(os.path.join(d, "k0")):
+        raise Error(f"no k0 of chain {st['chain']} under {base}: another drive?")
+    fd = os.open(os.path.join(d, "checkpoints"),
+                 os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, f"{last['i']} {last['tag']} {last['t']}\n".encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return last
+
+
+def cmd_init(base, new=False):
+    p = paths()
+    if not os.path.isdir(base) or os.path.islink(base):
+        raise Error(f"{base}: not a folder")
+    if os.path.exists(p["key"]) and not new:
+        raise Error("a chain exists (logseal status); --new starts another one")
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    if not _other_device(base, STATE_DIR):
+        raise Error(f"{base} is on this machine's disk: K_0 must go to the offline drive")
+    if os.path.exists(p["key"]):
+        old = state_load()["chain"]
+        od = os.path.join(STATE_DIR, f"old-{old}")
+        os.makedirs(od, mode=0o700)
+        _, k = key_read(p["key"])
+        key_overwrite(p["key"], 0, bytes(32))              # the old chain's key: gone
+        os.unlink(p["key"])
+        for f in ("state", "seals"):
+            os.replace(p[f], os.path.join(od, os.path.basename(p[f])))
+        say(f"old chain {old}: seals kept in {od}")
+    subprocess.run([CHATTR, "+C", STATE_DIR], env=ENV, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=False)  # btrfs: no copy-on-write
+    chain = os.urandom(8).hex()
+    k0 = os.urandom(32)
+    d = drive_dir(base, chain)
+    os.makedirs(d, mode=0o700)
+    write_new(os.path.join(d, "k0"), key_line(0, k0))
+    write_new(os.path.join(d, "info.txt"),
+              f"logseal chain {chain}, created {time.strftime('%F %T %z')}\n"
+              "k0 = the first key: keep this drive offline, plug it in only to check "
+              "(logseal verify) or to add a checkpoint\n".encode(), 0o644)
+    if key_read(os.path.join(d, "k0")) != (0, k0):
+        raise Error("k0 on the drive does not read back")
+    key_create(p["key"], 0, k0)
+    write_new(p["seals"], b"")
+    state_save({"v": 1, "chain": chain, "i": 0, "prev": ZERO, "journal": {}, "audit": {}})
+    say(f"chain {chain}: sealing everything there is now (a few minutes) ...")
+    rec = seal(verbose=True)
+    checkpoint(base)
+    say(f"seal 0: {len(rec['journal'])} journal files, {len(rec['audit'])} audit logs"
+        + (f", notes: {len(rec['notes'])}" if rec["notes"] else ""))
+    say("K_0 is on the drive only now; the machine holds K_1. Unmount and unplug the drive.")
+    return chain
+
+
+def verify(base, quick=False):
+    """-> problems, infos"""
+    st = state_load()
+    chain = st["chain"]
+    d = drive_dir(base, chain)
+    ki, k = key_read(os.path.join(d, "k0"))
+    if ki != 0:
+        raise Error("the drive's k0 is not a first key")
+    recs = seals_load()
+    probs, infos = [], []
+    prev = ZERO
+    for n, rec in enumerate(recs):
+        if rec.get("i") != n:
+            probs.append(f"seal {n}: numbered {rec.get('i', rec.get('bad_line'))}: seals removed, added or broken")
+            break
+        if rec.get("chain") != chain or rec.get("prev") != prev:
+            probs.append(f"seal {n}: does not follow seal {n - 1}")
+        if not hmac.compare_digest(str(rec.get("tag", "")), tag_of(k, rec)):
+            probs.append(f"seal {n}: tag wrong: the seal was changed or made without its key")
+        prev = str(rec.get("tag", ""))
+        k = evolve(k)
+    cps = []
+    cpf = os.path.join(d, "checkpoints")
+    if os.path.exists(cpf):
+        with open(cpf, encoding="utf-8") as f:
+            for line in f:
+                m = re.fullmatch(r"(\d+) ([0-9a-f]{64}) (\d+)\n?", line)
+                if m:
+                    cps.append((int(m.group(1)), m.group(2), int(m.group(3))))
+    for i, tag, _ in cps:
+        if i >= len(recs):
+            probs.append(f"checkpoint {i}: that seal is missing here: seals were removed")
+        elif recs[i].get("tag") != tag:
+            probs.append(f"checkpoint {i}: seal {i} is not the one on the drive")
+    infos.append(f"seals {len(recs)}, checkpoints on the drive {len(cps)}"
+                 + (f" (newest {cps[-1][0]})" if cps else ""))
+    gaps = [(recs[n]["t"] - recs[n - 1]["t"], n) for n in range(1, len(recs))
+            if isinstance(recs[n].get("t"), int) and isinstance(recs[n - 1].get("t"), int)
+            and recs[n]["t"] - recs[n - 1]["t"] > 3 * INTERVAL]
+    if gaps:
+        g, n = max(gaps)
+        infos.append(f"{len(gaps)} gap(s) over {3 * INTERVAL // 60} min between seals, longest "
+                     f"{g // 60} min before seal {n} (powered off? compare: journalctl --list-boots)")
+    notes = sum(len(r.get("notes", [])) for r in recs)
+    if notes:
+        infos.append(f"notes inside the seals: {notes} (files gone, a shorter audit log, read errors)")
+    if quick:
+        return probs, infos
+    jnow, anow = journal_files(), audit_files()
+    now = time.time()
+    ok = gone_old = 0
+    oldest_audit = min((os.stat(pth).st_mtime for pth, _ in anow.values()), default=now)
+    for rec in recs:
+        if not isinstance(rec.get("i"), int) or not isinstance(rec.get("t"), int):
+            continue
+        for part in rec.get("journal", []):
+            path = jnow.get(part["fid"])
+            if path is None:
+                if (part.get("t1") or 0) / 1e6 < now - RETENTION:
+                    gone_old += 1
+                else:
+                    probs.append(f"seal {rec['i']}: journal {short(part['file'])} gone, but its entries are recent")
+                continue
+            try:
+                n, h, _, _, reached = journal_range(path, part["from"], part["to"])
+            except Error as e:
+                probs.append(f"seal {rec['i']}: journal {short(path)}: {e}")
+                continue
+            if not reached or n != part["n"] or h != part["h"]:
+                probs.append(f"seal {rec['i']}: journal {short(path)}: entries changed "
+                             f"({n} now, {part['n']} sealed{'' if reached else ', end not found'})")
+            else:
+                ok += 1
+        for part in rec.get("audit", []):
+            hit = anow.get(part["id"])
+            if hit is None:
+                if rec["t"] < oldest_audit:
+                    gone_old += 1
+                else:
+                    probs.append(f"seal {rec['i']}: audit log {part['file']} gone, newer than the oldest one kept")
+                continue
+            path, size = hit
+            if size < part["to"]:
+                probs.append(f"seal {rec['i']}: audit log {os.path.basename(path)} shorter than sealed")
+                continue
+            if bytes_hash(path, part["from"], part["to"]) != part["h"]:
+                probs.append(f"seal {rec['i']}: audit log {os.path.basename(path)}: bytes "
+                             f"{part['from']}-{part['to']} changed")
+            else:
+                ok += 1
+    infos.append(f"sealed parts as sealed: {ok}; gone by age (retention / rotation): {gone_old}")
+    return probs, infos
+
+
+def status():
+    p = paths()
+    if not os.path.exists(p["key"]):
+        say("no chain (sudo logseal init <folder on the offline drive>)")
+        return 3
+    st = state_load()
+    recs = seals_load()
+    last = recs[-1] if recs else None
+    age = int(time.time() - last["t"]) if last else None
+    say(f"chain {st['chain']}: {len(recs)} seals"
+        + (f", last {time.strftime('%F %T', time.localtime(last['t']))} ({age // 60} min ago)" if last else ""))
+    if last and last.get("notes"):
+        say(f"notes in the last seal: {'; '.join(last['notes'])[:300]}")
+    return 0 if last and age <= 3 * INTERVAL else 1
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(argv) > 1 else 2
+    if os.geteuid() != 0:
+        print("logseal: run as root (sudo)", file=sys.stderr)
+        return 2
+    os.umask(0o077)
+    cmd, args = argv[1], argv[2:]
+    try:
+        if cmd == "init" and len(args) in (1, 2) and args[1:] in ([], ["--new"]):
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            with Lock():
+                cmd_init(args[0], new=args[1:] == ["--new"])
+            return 0
+        if cmd == "seal" and not args:
+            with Lock():
+                rec = seal()
+            if rec["notes"]:
+                say(f"seal {rec['i']} notes: {'; '.join(rec['notes'])[:400]}")
+            return 0
+        if cmd == "checkpoint" and len(args) == 1:
+            with Lock():
+                last = checkpoint(args[0])
+            say(f"checkpoint: seal {last['i']}")
+            return 0
+        if cmd == "verify" and len(args) in (1, 2) and args[1:] in ([], ["--quick"]):
+            with Lock():
+                probs, infos = verify(args[0], quick=args[1:] == ["--quick"])
+                for line in infos:
+                    say(line)
+                for line in probs[:40]:
+                    say(f"PROBLEM {line}")
+                if len(probs) > 40:
+                    say(f"PROBLEM ... {len(probs) - 40} more")
+                last = checkpoint(args[0])
+                say(f"checkpoint: seal {last['i']}")
+            say("all seals and sealed parts check out" if not probs else f"{len(probs)} problem(s)")
+            return 1 if probs else 0
+        if cmd == "status" and not args:
+            return status()
+    except (Error, OSError, ValueError, KeyError) as e:
+        print(f"logseal: {e}", file=sys.stderr)
+        return 2
+    print("logseal: bad arguments (logseal --help)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
