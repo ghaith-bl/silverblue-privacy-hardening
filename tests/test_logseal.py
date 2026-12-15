@@ -2,8 +2,9 @@
 # tests for integrity/logseal (forward-secure log seals): the export parser, the key chain,
 # a found change in a sealed journal entry / audit byte / seal, a removed seal up to a
 # checkpoint, a power cut between the steps of a seal, audit rotation, gone journal files;
-# the unit, timer and section agree with the tool. Temp dirs and a fake journalctl only
-# (stdlib, no root).
+# the unit, timer and section agree with the tool; logseal-check (the weekly drive check)
+# mounts for root only, verifies before it unmounts, is installed by the section. Temp dirs
+# and a fake journalctl only (stdlib, no root).
 #
 #   python3 -I -B -m unittest discover -s tests
 #
@@ -13,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,6 +24,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(HERE, 'integrity', 'logseal')
 UNIT = os.path.join(HERE, 'integrity', 'logseal.service')
 TIMER = os.path.join(HERE, 'integrity', 'logseal.timer')
+CHECK = os.path.join(HERE, 'integrity', 'logseal-check.sh')
 SCRIPT = os.path.join(HERE, 'harden-workstation.sh')
 README = os.path.join(HERE, 'README.md')
 
@@ -335,6 +338,48 @@ class TestUnits(unittest.TestCase):
         self.assertIn('write_file "$tool" 0755 < "$src/logseal"', s)
         self.assertIn('tool=/usr/local/sbin/logseal', s)
         self.assertIn('| `logseal`     |', read(README))
+
+
+class TestCheckTool(unittest.TestCase):
+    def setUp(self):
+        self.c = read(CHECK)
+
+    def test_section_installs_it_root_owned(self):
+        s = read(SCRIPT)
+        self.assertIn('write_file /usr/local/sbin/logseal-check 0755 < "$src/logseal-check.sh"', s)
+        self.assertIn('for f in logseal logseal-check.sh logseal.service logseal.timer; do', s)
+        self.assertIn('sudo logseal-check', read(README))
+
+    def test_runs_the_installed_tools_only(self):
+        self.assertIn('LOGSEAL=/usr/local/sbin/logseal\n', self.c)
+        self.assertIn('ALLOW=/usr/local/sbin/usb-allow-storage\n', self.c)
+        self.assertIn('[[ $EUID -eq 0 ]] || die', self.c)
+
+    def test_mounts_for_root_only_and_always_unmounts(self):
+        self.assertIn('opts=nosuid,nodev,noexec\n', self.c)
+        self.assertIn('opts+=",uid=0,gid=0,umask=077"', self.c)
+        self.assertIn('install -d -m 0700 -o root -g root "$MNT"', self.c)
+        self.assertIn('trap cleanup EXIT\n', self.c)
+        self.assertIn('mount -t "$fstype" -o "$opts" "$dev" "$MNT"', self.c)
+
+    def test_only_a_new_disk_and_one_labelled_file_system(self):
+        self.assertIn('comm -13 <(printf', self.c)
+        self.assertIn('die "more than one new USB disk', self.c)
+        self.assertIn('LABEL=LOGSEAL\n', self.c)
+        self.assertIn('die "${#found[@]} file systems labelled', self.c)
+        self.assertIn('die "the drive is plugged in already', self.c)
+
+    def test_verify_before_unmount_and_the_result_recorded(self):
+        v = self.c.index('"$LOGSEAL" verify "$MNT"; rc=$?')
+        self.assertLess(self.c.index('mounted=1'), v)
+        self.assertIn('0) record ok', self.c)
+        self.assertIn('1) record problem', self.c)
+        self.assertIn("printf '%s %s\\n' \"$(date -Iseconds)\" \"$1\" > \"$tmp\"", self.c)
+
+    def test_ascii_bash_syntax(self):
+        self.c.encode('ascii')
+        r = subprocess.run(['bash', '-n', CHECK], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == '__main__':

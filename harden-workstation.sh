@@ -2696,14 +2696,17 @@ sec_homelock() {
 ## `sudo logseal verify <folder on the drive>`. The chain starts by hand:
 ## `sudo logseal init <folder on the drive>` (the drive mounted by root on the text console,
 ## unplugged right after). Before that the timer finds no key and does nothing.
+## Every week (CIS Controls v8.1 8.11): `sudo logseal-check` on the text console: the drive
+## (label LOGSEAL) mounted for root only, logseal verify + a checkpoint, unmounted.
 sec_logseal() {
   local src f tool=/usr/local/sbin/logseal c0
   src="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/integrity"
-  for f in logseal logseal.service logseal.timer; do
+  for f in logseal logseal-check.sh logseal.service logseal.timer; do
     [[ -f $src/$f ]] || die "$src/$f missing (run from the repo)"
   done
   c0=$(section_changes)
   write_file "$tool" 0755 < "$src/logseal"
+  write_file /usr/local/sbin/logseal-check 0755 < "$src/logseal-check.sh"
   write_file /etc/systemd/system/logseal.service 0644 < "$src/logseal.service"
   write_file /etc/systemd/system/logseal.timer 0644 < "$src/logseal.timer"
   (( $(section_changes) == c0 )) || systemctl daemon-reload
