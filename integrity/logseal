@@ -26,10 +26,14 @@ seal, shows when the chain is checked with K_0.
 Sealed: journal files (/var/log/journal/*/*.journal and *.journal~), per file the entries
 after its last sealed cursor (journalctl --file -o export; every field but the cursor /
 seqnum pseudo fields, sorted: the same entry always hashes the same); audit logs
-(/var/log/audit/audit.log*), per file (inode + its first line) the bytes up to the last
-full line. A file that went away: the journal's retention (MaxRetentionSec) or auditd's
-rotation (num_logs) removes old files, so a gone part older than that is reported, not
-failed.
+(/var/log/audit/audit.log*), per file (inode + its first line; not the device number: on
+btrfs it can change at each boot) the bytes up to the last full line.
+A file that went away: journald removes an archived file once the first entry in it (the
+time in its name) is older than MaxRetentionSec (journal-vacuum.c; read from journald's
+config with systemd-analyze); auditd's rotation (num_logs) removes the oldest log. Such a
+file is reported, not failed, when journald was allowed to remove it before the seal that
+saw it gone (or before now, if no seal saw it yet); gone earlier, or an active journal
+file gone, stays a problem.
 Limits (docs/THREAT_MODEL.md, A8): what root writes before the next seal (up to 15 min) is
 sealed as if it were real; seals after the last checkpoint can be removed unseen; verify
 runs on this machine (the drive's K_0 is read here: do it from a clean boot). Seals add
@@ -52,9 +56,9 @@ STATE_DIR = "/var/lib/logseal"
 JOURNAL_DIR = "/var/log/journal"
 AUDIT_DIR = "/var/log/audit"
 JOURNALCTL = "/usr/bin/journalctl"
+SYSTEMD_ANALYZE = "/usr/bin/systemd-analyze"
 CHATTR = "/usr/bin/chattr"
 INTERVAL = 900                  # s between seals (logseal.timer)
-RETENTION = 31 * 86400          # journal files older than this may be gone (MaxRetentionSec=1month)
 LABEL = b"logseal-evolve-v1\0"
 SKIP = {b"__CURSOR", b"__SEQNUM", b"__SEQNUM_ID"}    # pseudo fields: not stored as they print
 DRIVE_SUB = "logseal"
@@ -217,6 +221,38 @@ def journal_file_id(path):
     return head[24:40].hex()
 
 
+def journal_head(name):
+    """the time journald goes by when it removes a file for age (journal-vacuum.c): the first
+    entry's, from the name of an archived file; None for an active file (never removed)"""
+    m = re.search(r"@[0-9a-f]{32}-[0-9a-f]{16}-([0-9a-f]{16})\.journal$", name)
+    if not m:
+        m = re.search(r"@([0-9a-f]{16})-[0-9a-f]{16}\.journal~$", name)
+    return int(m.group(1), 16) / 1e6 if m else None
+
+
+def _analyze(*args):
+    try:
+        r = subprocess.run([SYSTEMD_ANALYZE, *args], env=ENV, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "replace")
+
+
+def journal_retention():
+    """journald's MaxRetentionSec in seconds, parsed by systemd itself; 0 = not set (no file
+    is removed for age)"""
+    val = ""
+    for line in _analyze("cat-config", "systemd/journald.conf").splitlines():
+        m = re.fullmatch(r"\s*MaxRetentionSec\s*=\s*(\S*)\s*", line)
+        if m:
+            val = m.group(1)                 # the last one counts; empty = back to unset
+    if not val:
+        return 0
+    m = re.search(r"^\s*\S*s:\s*(\d+)\s*$", _analyze("timespan", val), re.M)
+    return int(m.group(1)) // 1000000 if m else 0
+
+
 def journal_files():
     out = {}
     if not os.path.isdir(JOURNAL_DIR):
@@ -236,8 +272,13 @@ def journal_files():
 
 # --- audit logs ------------------------------------------------------------------------
 
+def audit_id(ident):
+    """inode:first-line hash; ids sealed before 2026-12-17 had the device number in front"""
+    return ":".join(str(ident).split(":")[-2:])
+
+
 def audit_files():
-    """identity (dev:inode:first line) -> (path, size); auditd renames on rotation"""
+    """identity (inode:first line) -> (path, size); auditd renames on rotation"""
     out = {}
     if not os.path.isdir(AUDIT_DIR):
         return out
@@ -259,7 +300,7 @@ def audit_files():
         nl = first.find(b"\n")
         if nl < 0:
             continue                                     # no full line yet
-        ident = f"{st.st_dev}:{st.st_ino}:{hashlib.sha256(first[:nl + 1]).hexdigest()[:16]}"
+        ident = f"{st.st_ino}:{hashlib.sha256(first[:nl + 1]).hexdigest()[:16]}"
         out[ident] = (p, st.st_size)
     return out
 
@@ -368,8 +409,8 @@ def _recover(st, recs):
         st["journal"][part["fid"]] = {"path": st["journal"].get(part["fid"], {}).get("path", ""),
                                       "cursor": part["to"]}
     for part in last.get("audit", []):
-        st["audit"][part["id"]] = {"path": st["audit"].get(part["id"], {}).get("path", ""),
-                                   "off": part["to"]}
+        a = audit_id(part["id"])
+        st["audit"][a] = {"path": st["audit"].get(a, {}).get("path", ""), "off": part["to"]}
     st["i"], st["prev"] = last["i"] + 1, last["tag"]
     return st
 
@@ -377,7 +418,14 @@ def _recover(st, recs):
 def seal(verbose=False):
     """one seal of everything added since the last one -> the record"""
     p = paths()
-    st = _recover(state_load(), seals_last())
+    st = state_load()
+    audit = {}
+    for ident, v in st["audit"].items():                 # old ids: without the device number
+        a = audit_id(ident)
+        if a not in audit or v.get("off", 0) > audit[a].get("off", 0):
+            audit[a] = v
+    st["audit"] = audit
+    st = _recover(st, seals_last())
     ki, k = key_read(p["key"])
     if ki > st["i"]:
         raise Error(f"key ({ki}) is ahead of the seals ({st['i']}): logseal verify")
@@ -566,16 +614,22 @@ def verify(base, quick=False):
     now = time.time()
     ok = gone_old = 0
     oldest_audit = min((os.stat(pth).st_mtime for pth, _ in anow.values()), default=now)
+    seen_gone = {}                          # file id -> (time of the seal that saw it gone, name)
+    for rec in recs:
+        for note in rec.get("notes", []):
+            m = re.fullmatch(r"journal file gone: ([0-9a-f]{32}) \((.*)\)", str(note))
+            if m and m.group(1) not in seen_gone and isinstance(rec.get("t"), int):
+                seen_gone[m.group(1)] = (rec["t"], m.group(2))
+    gone_j = {}                             # journal file id -> [first seal, parts, name]
     for rec in recs:
         if not isinstance(rec.get("i"), int) or not isinstance(rec.get("t"), int):
             continue
         for part in rec.get("journal", []):
             path = jnow.get(part["fid"])
             if path is None:
-                if (part.get("t1") or 0) / 1e6 < now - RETENTION:
-                    gone_old += 1
-                else:
-                    probs.append(f"seal {rec['i']}: journal {short(part['file'])} gone, but its entries are recent")
+                g = gone_j.setdefault(part["fid"], [rec["i"], 0, ""])
+                g[1] += 1
+                g[2] = part.get("file") or g[2]
                 continue
             try:
                 n, h, _, _, reached = journal_range(path, part["from"], part["to"])
@@ -588,7 +642,7 @@ def verify(base, quick=False):
             else:
                 ok += 1
         for part in rec.get("audit", []):
-            hit = anow.get(part["id"])
+            hit = anow.get(audit_id(part["id"]))
             if hit is None:
                 if rec["t"] < oldest_audit:
                     gone_old += 1
@@ -604,6 +658,22 @@ def verify(base, quick=False):
                              f"{part['from']}-{part['to']} changed")
             else:
                 ok += 1
+    ret = journal_retention() if gone_j else 0
+    for fid, (i, n, name) in gone_j.items():
+        t_gone, noted = seen_gone.get(fid, (now, None))
+        name = noted or name
+        head = journal_head(name)
+        if head is None:
+            probs.append(f"seal {i}: journal {short(name)} gone: an active file (journald removes "
+                         "archived files only)")
+        elif not ret:
+            probs.append(f"seal {i}: journal {short(name)} gone: journald has no MaxRetentionSec")
+        elif head + ret <= t_gone:
+            gone_old += n
+        else:
+            probs.append(f"seal {i}: journal {short(name)} gone {(head + ret - t_gone) / 3600:.1f} h "
+                         f"before journald may remove it (first entry "
+                         f"{time.strftime('%F %T', time.localtime(head))} + MaxRetentionSec)")
     infos.append(f"sealed parts as sealed: {ok}; gone by age (retention / rotation): {gone_old}")
     return probs, infos
 

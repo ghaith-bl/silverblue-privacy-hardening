@@ -1,10 +1,13 @@
 #
 # tests for integrity/logseal (forward-secure log seals): the export parser, the key chain,
 # a found change in a sealed journal entry / audit byte / seal, a removed seal up to a
-# checkpoint, a power cut between the steps of a seal, audit rotation, gone journal files;
+# checkpoint, a power cut between the steps of a seal, audit rotation, gone journal files
+# (journald's rule: first entry + MaxRetentionSec, by the seal that saw it gone), audit ids
+# without the device number (old ids still match);
 # the unit, timer and section agree with the tool; logseal-check (the weekly drive check)
-# mounts for root only, verifies before it unmounts, is installed by the section. Temp dirs
-# and a fake journalctl only (stdlib, no root).
+# mounts for root only, verifies before it unmounts, sees the text console through sudo's
+# pty, is installed by the section. Temp dirs, a fake journalctl / systemd-analyze / ps
+# only (stdlib, no root).
 #
 #   python3 -I -B -m unittest discover -s tests
 #
@@ -53,6 +56,39 @@ for e in entries[start:]:
             out.write(k.encode() + b"=" + b + b"\n")
     out.write(b"\n")
 '''
+
+
+FAKE_ANALYZE = r'''#!/bin/sh
+# fake systemd-analyze: cat-config prints $FAKE_CONF; timespan knows 1month and 2week
+case $1 in
+  cat-config) cat "$FAKE_CONF" ;;
+  timespan) case $2 in
+              1month) printf 'Original: 1month\n      us: 2629800000000\n   Human: 1month\n' ;;
+              2week) printf 'Original: 2week\n      us: 1209600000000\n   Human: 2w\n' ;;
+              *) echo "Failed to parse time span" >&2; exit 1 ;;
+            esac ;;
+esac
+'''
+
+MONTH = 2629800             # systemd's 1month in s
+SID = 'fe' * 16             # the seqnum id in archived journal file names
+
+
+def archived(head_s, seq=1):
+    """an archived journal file name as journald gives it: seqnum id, head seqnum, head time"""
+    return f'system@{SID}-{seq:016x}-{int(head_s * 1e6):016x}.journal'
+
+
+class Clock:
+    """the time module, shifted by d seconds"""
+    def __init__(self, d):
+        self.d = d
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def time(self):
+        return time.time() + self.d
 
 
 def load_tool():
@@ -271,18 +307,99 @@ class TestVerify(Base):
         self.assertEqual([p['file'] for p in rec['audit']], ['audit.log'])
         self.assertEqual(self.problems(), [])
 
-    def test_gone_journal_file_old_is_info_recent_is_a_problem(self):
-        self.add_file('user-1000.journal', 'bb' * 16)
-        self.add_entries('user-1000.journal', 2, t_us=int((time.time() - 40 * 86400) * 1e6))
-        self.add_file('user-1001.journal', 'cc' * 16)
+    def gone(self, name, fid, head_s):
+        """an archived journal file whose first entry is at head_s; its last entries are new
+        (journald goes by the first one)"""
+        self.add_file(name, fid)
+        self.add_entries(name, 1, t_us=int(head_s * 1e6))
+        self.add_entries(name, 2)
+
+    def test_gone_journal_file_by_journalds_rule(self):
+        self.L.journal_retention = lambda: MONTH
+        old, young = archived(time.time() - 40 * 86400), archived(time.time() - 10 * 86400, 2)
+        self.gone(old, 'bb' * 16, time.time() - 40 * 86400)
+        self.gone(young, 'cc' * 16, time.time() - 10 * 86400)
+        self.add_file('user-1001.journal', 'ee' * 16)
         self.add_entries('user-1001.journal', 2)
         self.init()
-        for n in ('user-1000.journal', 'user-1001.journal'):
+        for n in (old, young, 'user-1001.journal'):
             os.unlink(os.path.join(self.jdir, n))
         probs, infos = self.L.verify(self.drive)
-        self.assertEqual(len(probs), 1, probs)
-        self.assertIn('user-1001.journal gone', probs[0])
+        self.assertEqual(len(probs), 2, probs)
+        self.assertTrue(any(young.replace(SID, '<id>') + ' gone 490.' in p
+                            and 'h before journald may remove it' in p for p in probs), probs)
+        self.assertTrue(any('user-1001.journal gone: an active file' in p for p in probs), probs)
         self.assertTrue(any('gone by age (retention / rotation): 1' in x for x in infos), infos)
+
+    def test_gone_early_stays_a_problem_after_its_time(self):
+        # removed 10 days after its first entry, seen gone by the next seal; a month later
+        # journald would be allowed to: still a problem (the seal saw it gone before that)
+        self.L.journal_retention = lambda: MONTH
+        name = archived(time.time() - 10 * 86400)
+        self.gone(name, 'bb' * 16, time.time() - 10 * 86400)
+        self.init()
+        os.unlink(os.path.join(self.jdir, name))
+        rec = self.L.seal()
+        self.assertTrue(any(n.startswith('journal file gone: ' + 'bb' * 16) for n in rec['notes']))
+        self.L.time = Clock(40 * 86400)
+        probs, _ = self.L.verify(self.drive)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn('h before journald may remove it', probs[0])
+
+    def test_gone_journal_file_without_retention_is_a_problem(self):
+        self.L.journal_retention = lambda: 0
+        name = archived(time.time() - 400 * 86400)
+        self.gone(name, 'bb' * 16, time.time() - 400 * 86400)
+        self.init()
+        os.unlink(os.path.join(self.jdir, name))
+        probs, _ = self.L.verify(self.drive)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn('journald has no MaxRetentionSec', probs[0])
+
+    def test_journal_head_from_the_name_as_journald(self):
+        head = 1790000000.25                         # the time in the name, in us
+        self.assertEqual(self.L.journal_head(archived(head, 0x1234)), head)
+        corrupt = '@'.join(('system', f'{int(head * 1e6):016x}-{0xabc:016x}.journal~'))
+        self.assertEqual(self.L.journal_head(corrupt), head)   # renamed by journald: time first
+        self.assertIsNone(self.L.journal_head('system.journal'))
+        self.assertIsNone(self.L.journal_head('user-1000.journal'))
+
+    def test_retention_read_with_systemds_parser(self):
+        t = self.tmp.name
+        fake = os.path.join(t, 'systemd-analyze')
+        with open(fake, 'w') as f:
+            f.write(FAKE_ANALYZE)
+        os.chmod(fake, 0o755)
+        self.L.SYSTEMD_ANALYZE = fake
+        conf = os.path.join(t, 'journald.conf')
+        self.L.ENV = dict(self.L.ENV, FAKE_CONF=conf)
+        for text, want in (('[Journal]\nMaxRetentionSec=1month\n', MONTH),
+                           ('[Journal]\nMaxRetentionSec=1month\n# x\nMaxRetentionSec=2week\n', 1209600),
+                           ('[Journal]\nMaxRetentionSec=1month\nMaxRetentionSec=\n', 0),
+                           ('[Journal]\nStorage=persistent\n', 0),
+                           ('[Journal]\nMaxRetentionSec=nonsense\n', 0)):
+            with open(conf, 'w') as f:
+                f.write(text)
+            self.assertEqual(self.L.journal_retention(), want, text)
+        self.L.SYSTEMD_ANALYZE = os.path.join(t, 'missing')
+        self.assertEqual(self.L.journal_retention(), 0)
+
+    def test_audit_ids_without_the_device_number_old_ids_still_match(self):
+        new_style = self.L.audit_files
+        self.L.audit_files = lambda: {f'57:{k}': v for k, v in new_style().items()}
+        self.init()                                  # seals and state with the old ids
+        self.L.audit_files = new_style               # the device number is no part any more
+        self.audit('audit.log', 2)
+        rec = self.L.seal()
+        self.assertEqual(rec['notes'], [])
+        self.assertEqual(len(rec['audit']), 1)
+        self.assertRegex(rec['audit'][0]['id'], r'^\d+:[0-9a-f]{16}$')
+        self.assertGreater(rec['audit'][0]['from'], 0)   # only the new lines, not again from 0
+        self.assertEqual(self.problems(), [])
+        with open(os.path.join(self.L.AUDIT_DIR, 'audit.log'), 'r+b') as f:
+            f.seek(len(f.readline()) + 5)            # a byte in the second line
+            f.write(b'X')
+        self.assertTrue(any('audit log audit.log: bytes 0-' in p for p in self.problems()))
 
     def test_journal_file_renamed_on_rotation_still_checks(self):
         self.init()
@@ -375,6 +492,29 @@ class TestCheckTool(unittest.TestCase):
         self.assertIn('0) record ok', self.c)
         self.assertIn('1) record problem', self.c)
         self.assertIn("printf '%s %s\\n' \"$(date -Iseconds)\" \"$1\" > \"$tmp\"", self.c)
+
+    def test_text_console_seen_through_sudos_pty(self):
+        # sudo with use_pty: tool (pts) <- sudo monitor (pts) <- sudo (tty3) <- bash (tty3)
+        m = re.search(r'^on_text_console\(\) \{\n.*?^\}\n', self.c, re.S | re.M)
+        self.assertIsNotNone(m)
+        self.assertIn('on_text_console "$PPID" || warn "not a text console', self.c)
+        with tempfile.TemporaryDirectory() as t:
+            with open(os.path.join(t, 'ps'), 'w') as f:
+                f.write('#!/bin/sh\n# fake ps -o FIELD= -p PID from $PS_TABLE (pid comm tty ppid)\n'
+                        'col=$(echo "$2" | tr -d =); awk -v p="$4" -v c="$col" '
+                        '\'$1 == p { if (c == "comm") print $2; else if (c == "tty") print $3; '
+                        'else print $4; found = 1 } END { exit !found }\' "$PS_TABLE"\n')
+            os.chmod(os.path.join(t, 'ps'), 0o755)
+            for table, want in (('100 sudo pts/3 99\n99 sudo tty3 50\n50 bash tty3 1\n', 0),
+                                ('100 sudo pts/3 99\n99 sudo pts/0 50\n50 bash pts/0 1\n', 1),
+                                ('100 bash pts/0 1\n', 1)):
+                tab = os.path.join(t, 'table')
+                with open(tab, 'w') as f:
+                    f.write(table)
+                r = subprocess.run(['bash', '-c', m.group(0) + 'on_text_console 100'],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   env={'PATH': t + ':/usr/bin:/bin', 'PS_TABLE': tab})
+                self.assertEqual(r.returncode, want, (table, r.stderr))
 
     def test_ascii_bash_syntax(self):
         self.c.encode('ascii')

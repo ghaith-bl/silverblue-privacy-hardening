@@ -60,6 +60,24 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+# a text console (Ctrl+Alt+F3)? sudo with use_pty (sudoers) runs this tool on a new pseudo
+# terminal, so `tty` never says /dev/ttyN: ask the sudo processes above it ($1 = the parent)
+# which terminal they came from
+on_text_console() {
+  local pid=$1 comm t n
+  [[ $(tty 2>/dev/null) == /dev/tty[0-9]* ]] && return 0
+  for (( n = 0; n < 8; n++ )); do
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 1
+    [[ ${comm// /} == sudo ]] || return 1
+    t=$(ps -o tty= -p "$pid" 2>/dev/null)
+    [[ ${t// /} == tty[0-9]* ]] && return 0
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null) || return 1
+    pid=${pid// /}
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  done
+  return 1
+}
+
 # USB disks now, one name per line (sdb), sorted
 usb_disks() { lsblk -dn -o NAME,TRAN 2>/dev/null | awk '$2 == "usb" { print $1 }' | sort; }
 
@@ -108,10 +126,7 @@ main() {
   [[ $EUID -eq 0 ]] || die "run with sudo"
   (( $# == 0 )) || die "usage: sudo logseal-check (no arguments)"
   [[ -x $LOGSEAL ]] || die "$LOGSEAL missing: sudo ./harden-workstation.sh logseal"
-  case $(tty 2>/dev/null) in
-    /dev/tty[0-9]*) ;;
-    *) warn "not a text console: better on one (Ctrl+Alt+F3), after a fresh boot" ;;
-  esac
+  on_text_console "$PPID" || warn "not a text console: better on one (Ctrl+Alt+F3), after a fresh boot"
 
   # 0. the seals on this machine, the check before
   st=$("$LOGSEAL" status 2>&1); rc=$?
