@@ -2,8 +2,8 @@
 
 Privacy and security hardening for a Fedora Silverblue workstation. CIS-aligned,
 measured with OpenSCAP, every deviation documented. My daily-driver laptop (Silverblue
-44) that also runs KVM/libvirt, rootless Podman (kind), Steam (Flatpak) and Mullvad VPN
-(WireGuard, lockdown mode).
+44) that also runs KVM/libvirt, rootless Podman (kind) and Mullvad VPN (WireGuard,
+lockdown mode).
 
 Goal: privacy, anonymity and security **without breaking** the tools I use every day.
 The CIS Benchmark is the measure, not the target: scap-security-guide, Fedora profile
@@ -57,8 +57,7 @@ Reports stay on the host, never in git (`.gitignore`: `scap-*`).
 - Secure Boot on, kernel lockdown `integrity`, only Fedora-signed modules, no NVIDIA
   driver (dGPU off) -> [docs/secure-boot.md](docs/secure-boot.md)
 - KVM/libvirt NAT (`virbr0`), rootless Podman + kind, toolbox
-- Steam (Flatpak), Brave (RPM, Brave's repo), Mullvad VPN (RPM, CLI, lockdown mode,
-  auto-connect at boot)
+- Brave (RPM, Brave's repo), Mullvad VPN (RPM, CLI, lockdown mode, auto-connect at boot)
 - hostfw: own nftables egress filter next to firewalld, enforce from boot ->
   [firewall/README.md](firewall/README.md)
 - Two accounts: GNOME daily user without sudo, text-console admin (see below)
@@ -93,7 +92,7 @@ sudo ./harden-workstation.sh all
 | `PRINTING`             | `off`      | `off` masks CUPS + cups-browsed (no printing, no printer discovery); `on` = leave |
 | `FINGERPRINT`          | `disable`  | turn off `with-fingerprint` before enabling faillock; GDM fingerprint login off (locked) |
 | `MIC_DISABLE`          | `all`      | `all` (every mic: laptop, jack, USB, Bluetooth) / `internal` (laptop + jack mic) / `no`; via WirePlumber, speakers unaffected |
-| `ENABLE_NOISY_AUDIT`   | `no`       | DAC / delete / failed-open audit rules (very noisy with Steam / Brave) |
+| `ENABLE_NOISY_AUDIT`   | `no`       | DAC / delete / failed-open audit rules (very noisy with Brave) |
 | `MAKE_AUDIT_IMMUTABLE` | `yes`      | `-e 2`: audit rules locked until reboot |
 | `IDLE_LOCK_SECONDS`    | `900`      | GNOME idle lock |
 | `LOCATION_OFF`         | `yes`      | `gnome`: location services + automatic time zone off (locked), `geoclue.service` masked; the time zone stays as set |
@@ -124,7 +123,7 @@ sudo ./harden-workstation.sh all
 | `KERNEL_ARGS`          | `(initcall_blacklist=af_alg_init page_alloc.shuffle=1 rd.shell=0 rd.emergency=halt init_on_free=1 iommu.strict=1 hash_pointers=always proc_mem.force_override=never module.sig_enforce=1 debugfs=off bdev_allow_write_mounted=0)` | kernel args of `kargs`; `()` = none |
 | `IOMMU`                | `vendor`   | `kargs`: IOMMU arg of this CPU (Intel `intel_iommu=on`, AMD `amd_iommu=force_isolation`) + `iommu.passthrough=0`; `no` = none |
 | `EARLY_PCI_DMA_OFF`    | `yes`      | `kargs`: `efi=disable_early_pci_dma` on EFI boots (no device DMA before the IOMMU is up); `no` = none |
-| `IA32_EMULATION`       | `off`      | `kargs`: `ia32_emulation=off` (no 32-bit programs or system calls); `on` = none. Steam: `sudo tools/ia32.sh on` / `off`, a reboot each |
+| `IA32_EMULATION`       | `off`      | `kargs`: `ia32_emulation=off` (no 32-bit programs or system calls); `on` = none. A 32-bit program (Steam, for example): `sudo tools/ia32.sh on` / `off`, a reboot each |
 | `PTRACE_SCOPE`         | `3`        | `sysctl`: `2` = only root may trace, `3` = nobody (one-way until reboot) |
 
 User names are given on the command line and stay out of git:
@@ -233,7 +232,7 @@ else. Root stays locked.
 |---|---|---|
 | login | text console only | GNOME |
 | groups | wheel, mullvad, sectop | own group only |
-| work | sudo, rpm-ostree, mullvad, `sudo virsh`, installs, sectop UI | browsers, Steam, rootless Podman / kind, toolbox, git |
+| work | sudo, rpm-ostree, mullvad, `sudo virsh`, installs, sectop UI | browsers, rootless Podman / kind, toolbox, git |
 | password | memorized + offline copy, never typed in GNOME | own |
 
 - Repos: the daily user commits and pushes; the admin pulls its own https clones,
