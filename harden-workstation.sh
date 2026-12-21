@@ -117,6 +117,9 @@ IDS_RULES_UPDATE="weekly"    # ids section: ET Open (selected categories) weekly
                              # download
 APP_UNITS=(brave-browser)    # appunit section: desktop ids started as their own service (launcher
                              # forks before GNOME moves it: Chromium family); () = none
+SUDO_TIMEOUT=0               # sudo section: minutes a sudo password stays valid; 0 = asked
+                             # every time (STIG RHEL-10-600540; CIS allows up to 15).
+                             # tools/admin-run.sh asks once per script
 ADMIN_USER="${ADMIN_USER:-}" # accounts section: CLI-only admin (wheel, text console, hidden
                              # from GDM); "" = one account, the section does nothing
 DAILY_USER="${DAILY_USER:-}" # accounts section: GNOME daily user, no sudo. Also the user of
@@ -628,13 +631,20 @@ EOF
   fi
 }
 
+# sudo: no cached password (STIG RHEL-10-600540 fix value, NIST IA-11): every sudo asks.
+# Admin scripts still ask once: tools/admin-run.sh runs the whole script in one sudo.
+# Always the invoking user's own password (RHEL-10-600550: !targetpw !rootpw !runaspw)
 sec_sudo() {
   local tmp
+  [[ $SUDO_TIMEOUT =~ ^[0-9]+$ ]] || die "SUDO_TIMEOUT must be a number of minutes (0 = always ask)"
   tmp=$(mktemp)
-  cat > "$tmp" <<'EOF'
+  cat > "$tmp" <<EOF
 Defaults use_pty
 Defaults logfile="/var/log/sudo.log"
-Defaults timestamp_timeout=5
+Defaults timestamp_timeout=$SUDO_TIMEOUT
+Defaults !targetpw
+Defaults !rootpw
+Defaults !runaspw
 EOF
   if visudo -cqf "$tmp"; then
     write_file /etc/sudoers.d/90-cis 0440 < "$tmp"

@@ -157,6 +157,9 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | faillock | `faillock --user "$USER"` | empty table |
 | su blocked | `su -` | `Permission denied` |
 | sudo works | `sudo -k && sudo true` | OK |
+| sudo keeps no password | right after: `sudo -n true` | `a password is required` (timestamp_timeout=0) |
+| sudo settings | `sudo sudo -l -U <admin> \| sed -n '/Matching Defaults/,/^$/p'` | `use_pty`, `logfile=/var/log/sudo.log`, `timestamp_timeout=0`, `!targetpw`, `!rootpw`, `!runaspw` |
+| admin script, one sudo | `tools/admin-run.sh <name>.sh` (a script with `# admin-run: root`) | one password prompt; `/var/log/sudo.log`: one `COMMAND=/usr/bin/bash -c ...` line, then root lines for its sudo calls; a script without that line: `an older script`, not run |
 | sudo log | `sudo tail -3 /var/log/sudo.log` | recent commands |
 | microphone off | `wpctl status` | `Sources:` empty |
 | location off | `gsettings get org.gnome.system.location enabled`; `gsettings writable org.gnome.system.location enabled`; `systemctl is-enabled geoclue.service` | `false`; `false` (locked); `masked` |

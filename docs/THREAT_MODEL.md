@@ -219,8 +219,8 @@ Tor, Qubes and Tails list the same kind of limits.
   enough for a port I do not use. sectop shows it when the level or the DMA protection change
 - journal: persistent, kept one month (`MaxRetentionSec=1month`, journald section,
   2026-11-23); before: only journald's default size cap, 2.9 GB, history since 2026-07
-- admin account: scripts from my daily session run as the admin, after I read them in
-  full (`tools/admin-run.sh`). If a bad one gets through, it cannot hide in the admin's
+- admin account: scripts from my daily session run as root in one sudo, after I read
+  them in full (`tools/admin-run.sh`; sudo keeps no password, 2026-12-21). If a bad one gets through, it cannot hide in the admin's
   shell (14 plant tries refused on the host, 2026-11-19): the shell files are locked, PATH has no folder from the home, and nothing new
   can be created at the top of the home or in its config folders. Two ways stay open,
   both planned: a process the script leaves running until I log out or reboot, and the

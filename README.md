@@ -192,7 +192,7 @@ sudo harden-check --accept            # after a change you made or an OS update:
 | `coredump`    | no core dumps | crashes not saved |
 | `journald`    | persistent, compressed journal, no syslog forward, kept one month (`MaxRetentionSec=1month`; drop-in only) | journal entries older than a month are deleted |
 | `gnome`       | no automount / autorun, 15 min idle lock, no login user list (dconf `gdm`, all locked); GDM: password login only (switchable authentication, passkey, web login, smartcard off and locked; fingerprint with `FINGERPRINT=disable`); location off + `geoclue.service` masked, privacy keys (dconf `local` `91-privacy`, locked) | type the user name at login; no other login method offered; no location for any app, no automatic time zone; no recent files list; trash emptied after `GNOME_OLD_FILES_DAYS` (1 day); lock screen shows no notifications |
-| `sudo`        | `use_pty`, `/var/log/sudo.log`, 5 min timeout | password asked again after 5 min |
+| `sudo`        | `use_pty`, `/var/log/sudo.log`, no password cache (`SUDO_TIMEOUT=0`), always your own password (`!targetpw !rootpw !runaspw`) | every `sudo` asks the password; an admin script asks once (`tools/admin-run.sh`) |
 | `pam`         | faillock (5 tries -> 15 min), pwhistory (24), pwquality (15 chars, 4 classes, dictionary check), no empty passwords | lockout includes the lock screen |
 | `pwage`       | password max age `PASS_MAX_DAYS`, min age `PASS_MIN_DAYS`, warning `PASS_WARN_AGE` (login.defs + every login account); no lock after expiry | change the password once a year; not twice in one day (root can: `sudo passwd <user>`) |
 | `su`          | `su` limited to the empty group `sugroup` | use `sudo` |
@@ -249,12 +249,12 @@ else. Root stays locked.
   running, the admin's clones ([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md))
 - Host changes: one script per step, handed over in `/tmp/to-admin` and run with
   `tools/admin-run.sh <step>.sh` on tty3 (shows the script, asks for the first 8
-  characters of its sha256 for now, 16 later, sudo per line, output copy in
-  `/tmp/from-admin`).
+  characters of its sha256 for now, 16 later, runs it as root in one sudo, output copy
+  in `/tmp/from-admin`).
 
 ## Tools
 
-- `tools/admin-run.sh` - review, then run, a script from the daily user (as the admin)
+- `tools/admin-run.sh` - review, then run, a script from the daily user (one sudo, the whole script as root)
 - `tools/check-accounts.sh <admin> <daily>` - read-only PASS / FAIL check of the account split
 - `tools/check-tailoring.py [<data stream>]` - `compliance/tailoring.xml` against the installed
   scap-security-guide (after an update, before a scan)

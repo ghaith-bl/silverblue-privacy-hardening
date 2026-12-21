@@ -82,6 +82,7 @@ sudo rm /etc/modprobe.d/90-cis-blacklist.conf     # modules: the blocked ones lo
 sudo rm /etc/systemd/coredump.conf.d/90-cis.conf /etc/security/limits.d/90-cis-coredump.conf
 sudo systemctl daemon-reload                      # coredump: stored again (core limit: next login)
 sudo rm /etc/sudoers.d/90-cis && sudo visudo -c   # sudo: no use_pty, no log file, default timeout
+                                                  # (5 min; tools/admin-run.sh still works)
 sudo sed -i '/pam_wheel.so use_uid group=sugroup/d' /etc/pam.d/su   # su: every user may try again
 sudo cp /var/backups/hardening/<time>/etc/audit/auditd.conf /etc/audit/ && sudo auditctl --signal reload
                                                   # auditd: actions / ring size before (file of the
