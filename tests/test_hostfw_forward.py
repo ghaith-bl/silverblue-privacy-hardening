@@ -53,6 +53,26 @@ class ForwardIsolatedBridge(unittest.TestCase):
         for r in self.rules[:first]:
             self.assertNotIn('accept', r)
 
+    def test_split_mark_rejected_first(self):
+        """A VM flow with the split tunneling mark goes to the uplink (Mullvad's route
+        rules): rejected before anything else, in every mode (no jump enforce)."""
+        self.assertEqual(self.index('iifname @if_vm ct mark 0x00000f41 goto deny_fwd_vm_split'), 0)
+        self.assertEqual(self.index('oifname @if_vm ct mark 0x00000f41 goto deny_fwd_vm_split'), 1)
+        rules = chain('deny_fwd_vm_split')
+        self.assertNotIn('jump enforce', rules)
+        self.assertNotIn('accept', ' '.join(rules))
+        self.assertEqual(rules[-1], 'reject with icmpx admin-prohibited')
+        self.assertIn('meta l4proto tcp reject with tcp reset', rules)
+
+    def test_mss_clamp_before_accept(self):
+        mss = self.index('iifname @if_vm oifname @if_vpn tcp flags syn / syn,rst')
+        self.assertIn('tcp option maxseg size set rt mtu', self.rules[mss])
+        self.assertLess(mss, self.index('ct state established,related accept'))
+        # the reply side too: the host's "fragmentation needed" never reaches a VM
+        back = self.index('iifname @if_vpn oifname @if_vm tcp flags syn,ack / syn,ack,rst')
+        self.assertIn('tcp option maxseg size set 1240', self.rules[back])
+        self.assertLess(back, self.index('ct state established,related accept'))
+
     def test_tunnel_accept_after_private_deny(self):
         self.assertLess(self.index('iifname @if_vm_iso ip daddr @lan4'),
                         self.index('iifname @if_vm oifname @if_vpn accept'))

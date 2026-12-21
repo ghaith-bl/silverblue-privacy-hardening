@@ -157,6 +157,8 @@ table inet hostfw {
 	counter in_vpn           { comment "new inbound from tunnel (firewalld drops)" }
 	counter out_noscope      { comment "new host flows from GNOME Shell's cgroup (app without its own scope)" }
 	counter out_split        { comment "split tunneling (ct mark 0xf41) not to a VM bridge: rejected in every mode" }
+	counter fwd_vm_split     { comment "forwarded VM traffic with the split tunneling mark (ct mark 0xf41): rejected in every mode" }
+	counter fwd_vm_mss       { comment "new VM tcp flows via the tunnel (SYN out, SYN-ACK back): MSS clamped to fit the tunnel (not a verdict)" }
 
 	# ---------- mode switch ----------
 
@@ -233,6 +235,18 @@ table inet hostfw {
 	chain deny_out_split {
 		counter name "out_split"
 		limit rate 10/minute burst 20 packets log prefix "HFW-OUT-SPLIT: " level info flags skuid
+		reject with icmpx admin-prohibited
+	}
+
+	# forwarded VM traffic never carries the split tunneling mark: kvmlan marks host <-> VM
+	# packets only. With the mark, Mullvad routes it to the main table (uplink) and its own
+	# forward / nat chains accept and masquerade it. Seen 2026-12-20: host ICMP errors about
+	# a VM flow (RELATED) marked the whole flow. Own reject, every mode, no jump enforce;
+	# tcp reset so the VM's connection ends at once instead of hanging.
+	chain deny_fwd_vm_split {
+		counter name "fwd_vm_split"
+		limit rate 10/minute burst 20 packets log prefix "HFW-FWD-VM-SPLIT: " level info
+		meta l4proto tcp reject with tcp reset
 		reject with icmpx admin-prohibited
 	}
 
@@ -358,6 +372,15 @@ table inet hostfw {
 		# tunnel never leaves another way (tunnel down: its next packets would take the
 		# uplink with the tunnel address NATed in), nothing to private / VPN-internal
 		# addresses inside the tunnel (the VPN gateway's own services: DNS, tcp 1337), no IPv6.
+		iifname @if_vm ct mark 0x00000f41 goto deny_fwd_vm_split comment "fwd_vm_split"
+		oifname @if_vm ct mark 0x00000f41 goto deny_fwd_vm_split comment "fwd_vm_split"
+		# tunnel MTU (1380) below the bridge MTU (1500), and the host's "fragmentation
+		# needed" never reaches a VM (kvmlan does not mark it, Mullvad's output chain drops
+		# it): both ends of a new VM tcp flow get a segment size that fits the tunnel.
+		# VM SYN: the tunnel route's MTU. Reply SYN-ACK: fixed 1240 (fits any tunnel MTU
+		# from 1280, Mullvad's lowest). Only ever lowered (nft keeps a smaller value).
+		iifname @if_vm oifname @if_vpn tcp flags syn / syn,rst counter name "fwd_vm_mss" tcp option maxseg size set rt mtu comment "fwd_vm_mss"
+		iifname @if_vpn oifname @if_vm tcp flags syn,ack / syn,ack,rst counter name "fwd_vm_mss" tcp option maxseg size set 1240 comment "fwd_vm_mss"
 		iifname @if_vm_iso oifname != @if_vpn goto deny_fwd_vm_lan comment "fwd_vm_iso"
 		oifname @if_vm_iso iifname != @if_vpn goto deny_fwd_vm_lan comment "fwd_vm_iso"
 		iifname @if_vm_iso meta nfproto ipv6 goto deny_fwd_vm_lan comment "fwd_vm_iso"
