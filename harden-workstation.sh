@@ -117,6 +117,9 @@ IDS_RULES_UPDATE="weekly"    # ids section: ET Open (selected categories) weekly
                              # download
 APP_UNITS=(brave-browser)    # appunit section: desktop ids started as their own service (launcher
                              # forks before GNOME moves it: Chromium family); () = none
+FAILLOCK_DENY=3              # pam section: failures in 15 min before a 15 min lock (STIG
+                             # RHEL-10-600410: <= 3; CIS: <= 5)
+FAILLOCK_DIR=/var/log/faillock  # pam section: tally kept over reboots (STIG RHEL-10-600430)
 SUDO_TIMEOUT=0               # sudo section: minutes a sudo password stays valid; 0 = asked
                              # every time (STIG RHEL-10-600540; CIS allows up to 15).
                              # tools/admin-run.sh asks once per script
@@ -231,6 +234,19 @@ set_kv() {
     sed -i -E "s|^[#[:space:]]*${key}[[:space:]]*=.*|${key} = ${val}|" "$tmp"
   else
     printf '%s = %s\n' "$key" "$val" >> "$tmp"
+  fi
+  commit_file "$file" "$tmp"
+}
+
+# set_flag <file> <word>   ->   a line with only that word (uncomments "# word")
+set_flag() {
+  local file="$1" word="$2" tmp
+  tmp=$(mktemp)
+  if [[ -f $file ]]; then cat "$file" > "$tmp"; fi
+  if grep -Eq "^[#[:space:]]*${word}[[:space:]]*$" "$tmp"; then
+    sed -i -E "s|^[#[:space:]]*${word}[[:space:]]*$|${word}|" "$tmp"
+  else
+    printf '%s\n' "$word" >> "$tmp"
   fi
   commit_file "$file" "$tmp"
 }
@@ -687,11 +703,18 @@ sec_pam() {
   done
   if (( $(section_changes) )); then authselect apply-changes >/dev/null; fi
 
-  set_kv /etc/security/faillock.conf deny 5
-  set_kv /etc/security/faillock.conf fail_interval 900
-  set_kv /etc/security/faillock.conf unlock_time 900
+  # faillock: DISA STIG RHEL 10 (RHEL-10-600410 deny <= 3, 600420 fail_interval >= 900,
+  # 600415 even_deny_root, 600430 dir that survives a reboot, audit), except unlock_time:
+  # 900, not 0 (600425): one admin and root locked, so a permanent lock would need a
+  # rescue boot (NIST SP 800-53 AC-7 allows a time-limited lock; docs/deviations.md)
+  local fl=/etc/security/faillock.conf w
+  set_kv "$fl" deny "$FAILLOCK_DENY"
+  set_kv "$fl" fail_interval 900
+  set_kv "$fl" unlock_time 900
+  for w in silent audit even_deny_root; do set_flag "$fl" "$w"; done
+  faillock_dir "$fl"
   set_kv /etc/security/pwhistory.conf remember 24
-  log "faillock: 5 failures -> locked 15 min | pwhistory: last 24 passwords"
+  log "faillock: $FAILLOCK_DENY failures in 15 min -> locked 15 min, root too, audited | pwhistory: last 24 passwords"
 
   # Written to the main pwquality.conf (the scanner only checks that file). minlen 15: NIST
   # SP 800-63B-4 minimum for a password used alone (CIS: 14); minclass 4: CIS (deviations.md)
@@ -708,6 +731,27 @@ sec_pam() {
     changed "removed /etc/security/pwquality.conf.d/90-cis.conf"
   fi
   log "pwquality: min 15 chars, 4 character classes, dictionary check"
+}
+
+# faillock tally in FAILLOCK_DIR (kept over reboots; /run/faillock is not), labeled
+# faillog_t like /run/faillock (as scap-security-guide's fix for the STIG rule). Without
+# semanage the default /run/faillock stays: pam_faillock could not write an unlabeled dir
+faillock_dir() {
+  local fl="$1" d=$FAILLOCK_DIR
+  [[ $d =~ ^/var/[a-z/]+$ ]] || die "FAILLOCK_DIR must be a plain path under /var"
+  if ! command -v semanage >/dev/null; then
+    warn "no semanage: faillock tally left in /run/faillock (cleared at boot)"
+    return 0
+  fi
+  if [[ ! -d $d ]]; then install -d -m 0755 -o root -g root "$d"; changed "dir $d"; fi
+  set_owner_mode root:root 0755 "$d"
+  if ! grep -Fq "$d(/.*)?" < <(semanage fcontext -l -C 2>/dev/null); then
+    semanage fcontext -a -t faillog_t "$d(/.*)?"
+    changed "SELinux file context $d faillog_t"
+  fi
+  if [[ $(stat -c %C "$d") != *:faillog_t:* ]]; then restorecon -R "$d"; changed "$d relabeled"; fi
+  [[ $(stat -c %C "$d") == *:faillog_t:* ]] || die "$d is not faillog_t after restorecon"
+  set_kv "$fl" dir "$d"
 }
 
 ## CIS: password aging. login.defs (new accounts) + chage on every login account (uid >= 1000
@@ -760,15 +804,22 @@ sec_su() {
     warn "group sugroup has members - su rule not added"
     return 0
   fi
-  if grep -Eq '^auth[[:space:]]+required[[:space:]]+pam_wheel\.so.*group=sugroup' /etc/pam.d/su; then
-    log "su already restricted"
+  # requisite, not required (CIS text): a refused user leaves the stack at once, so
+  # pam_faillock (system-auth) never counts a su try against the target account: a
+  # program in the daily session could otherwise lock the admin with su <admin>
+  if grep -Eq '^auth[[:space:]]+requisite[[:space:]]+pam_wheel\.so.*group=sugroup' /etc/pam.d/su; then
+    log "su already restricted (requisite)"
     return 0
   fi
   backup /etc/pam.d/su
-  sed -i -E '/^auth[[:space:]]+sufficient[[:space:]]+pam_rootok\.so/a auth            required        pam_wheel.so use_uid group=sugroup' /etc/pam.d/su
-  if grep -q 'group=sugroup' /etc/pam.d/su; then
-    log "su restricted to the empty group sugroup (use sudo instead)"
-    changed "/etc/pam.d/su pam_wheel group=sugroup"
+  if grep -Eq '^auth[[:space:]]+required[[:space:]]+pam_wheel\.so.*group=sugroup' /etc/pam.d/su; then
+    sed -i -E 's/^auth([[:space:]]+)required([[:space:]]+pam_wheel\.so.*group=sugroup)/auth\1requisite\2/' /etc/pam.d/su
+  else
+    sed -i -E '/^auth[[:space:]]+sufficient[[:space:]]+pam_rootok\.so/a auth            requisite       pam_wheel.so use_uid group=sugroup' /etc/pam.d/su
+  fi
+  if grep -Eq '^auth[[:space:]]+requisite[[:space:]]+pam_wheel\.so.*group=sugroup' /etc/pam.d/su; then
+    log "su restricted to the empty group sugroup, requisite (use sudo instead)"
+    changed "/etc/pam.d/su pam_wheel requisite group=sugroup"
 
   else
     warn "pam_rootok line not found in /etc/pam.d/su - nothing changed"
@@ -1300,7 +1351,7 @@ rules_cis() {
 -w /var/log/sudo.log -p wa -k sudo_log_file
 
 ## ---- Logins and sessions ----
--w /var/run/faillock -p wa -k logins
+-w /var/log/faillock -p wa -k logins
 -w /var/log/lastlog -p wa -k logins
 -w /var/lib/lastlog -p wa -k logins
 -w /var/run/utmp -p wa -k session
@@ -2066,8 +2117,24 @@ EOF
 ## off (SVIRT_OFF_BOOLEANS: host USB devices, files on NFS; no VM here uses either), and
 ## libvirt refuses a domain that asks to run without sVirt (qemu.conf
 ## security_require_confined = 1; libvirt's default is 0 = <seclabel type='none'/> works).
+# qemu-bridge-helper is setuid root and lets any user put a tap on a bridge its ACL allows
+# (Fedora: "allow virbr0" = the lab bridge, past its firewall policy). No allow line =
+# every bridge refused (qemu-bridge-helper.c: default deny, deny wins). libvirt system VMs
+# do not use the helper. Mode and owner of the file stay as the package made them
+bridge_acl() {
+  local f=/etc/qemu/bridge.conf tmp
+  [[ -f $f ]] || { log "$f missing (no qemu bridge helper) - nothing to do"; return 0; }
+  tmp=$(mktemp)
+  printf '%s\n' '# qemu-bridge-helper: no bridge for anyone (svirt section). System VMs do not' \
+    '# use the helper. An allow line here lets every user attach a tap to that bridge.' \
+    'deny all' > "$tmp"
+  commit_file "$f" "$tmp"
+  log "$f: deny all (no user may attach a tap to a bridge)"
+}
+
 sec_svirt() {
   local conf=/etc/libvirt/qemu.conf b u on=()
+  bridge_acl            # not an SELinux setting: also without SELinux
   if ! command -v getsebool >/dev/null || ! command -v selinuxenabled >/dev/null || ! selinuxenabled; then
     warn "SELinux off or its tools missing - skipped"; return 0
   fi

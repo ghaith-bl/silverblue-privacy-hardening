@@ -7,6 +7,10 @@ ls /var/backups/hardening/                       # restore files from here (one 
                                                  # that changed something: the files before it)
 sudo authselect disable-feature with-faillock    # PAM lockout off
 faillock --user <user> --reset                   # from a root shell, if locked ($USER is root there)
+                                                 # (the tally is in /var/log/faillock: a reboot keeps a lock)
+sudo sed -i '/^dir = /d' /etc/security/faillock.conf   # tally back in /run/faillock (cleared at boot)
+sudo sed -i 's/^auth\([[:space:]]*\)requisite\([[:space:]]*pam_wheel\)/auth\1required\2/' /etc/pam.d/su   # su gate as CIS writes it
+sudo cp /var/backups/hardening/<time>/etc/qemu/bridge.conf /etc/qemu/   # qemu bridge helper ACL before svirt
 sudo sed -i 's/^minlen = .*/minlen = 14/' /etc/security/pwquality.conf   # pam: CIS length (new passwords)
 sudo systemctl unmask <unit>                     # bring a service back
 sudo rpm-ostree kargs --delete=systemd.ssh_auto=no   # sshd: systemd's local SSH socket back at the

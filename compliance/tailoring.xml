@@ -27,7 +27,6 @@
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_dconf_gnome_login_banner_text" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_sshd_enable_warning_banner_net" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_package_systemd-journal-remote_installed" selected="false"/>
-    <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_accounts_passwords_pam_faillock_even_deny_root_or_root_unlock_time" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_ensure_root_password_configured" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_service_bluetooth_disabled" selected="false"/>
     <!-- Two accounts -->
@@ -35,6 +34,8 @@
     <!-- Passwords: CIS on purpose -->
     <xccdf-1.2:set-value idref="xccdf_org.ssgproject.content_value_var_password_pam_minlen">15</xccdf-1.2:set-value>
     <!-- Changed on purpose -->
+    <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_use_pam_wheel_group_for_su" selected="false"/>
+    <xccdf-1.2:set-value idref="xccdf_org.ssgproject.content_value_var_accounts_passwords_pam_faillock_dir">/var/log/faillock</xccdf-1.2:set-value>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_sysctl_kernel_yama_ptrace_scope" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_audit_rules_dac_modification_chmod" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_audit_rules_dac_modification_chown" selected="false"/>
