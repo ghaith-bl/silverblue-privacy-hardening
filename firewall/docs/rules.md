@@ -106,21 +106,36 @@ observe-log.md (2026-11-01, 2026-11-05).
 
 | # | comment | match | action | prefix |
 |---|---|---|---|---|
-| 1 | fwd_vm_iso | if_vm_iso -> not the tunnel; not the tunnel -> if_vm_iso (every packet, established too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 2 | fwd_vm_iso | if_vm_iso, IPv6 | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 3 | fwd_vm_iso | if_vm_iso -> lan4 (private, CGNAT, link-local, multicast), through the tunnel too | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 4 | fwd_est | ct established,related | accept | - |
-| 5 | fwd_vm_new | if_vm -> wg0-mullvad, ct new | accept + log | HFW-FWD-VM-NEW |
-| 6 | fwd_vm_vpn | if_vm -> wg0-mullvad | accept | - |
-| 7 | fwd_vm_iso | if_vm_iso -> anything else; anything -> if_vm_iso (new, the tunnel too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
-| 8 | fwd_vm_cross | if_vm -> if_vm (after fwd_vm_iso: virbr0 <-> virbr0 only) | accept | - |
-| 9 | fwd_vm_lan | if_vm -> anything else (LAN, uplink) | deny | HFW-FWD-VM-LAN |
-| 10 | fwd_in | any other new forwarded flow | deny | HFW-FWD-IN |
+| 1 | fwd_vm_split | if_vm -> anything, ct mark 0xf41 (split tunneling mark) | reject (tcp reset, else icmpx), every mode | HFW-FWD-VM-SPLIT |
+| 2 | fwd_vm_split | anything -> if_vm, ct mark 0xf41 | reject, every mode | HFW-FWD-VM-SPLIT |
+| 3 | fwd_vm_mss | if_vm -> wg0-mullvad, tcp SYN | MSS set to the route MTU (only lowered), counter fwd_vm_mss | - |
+| 4 | fwd_vm_mss | wg0-mullvad -> if_vm, tcp SYN-ACK | MSS set to 1240 (only lowered), counter fwd_vm_mss | - |
+| 5 | fwd_vm_iso | if_vm_iso -> not the tunnel; not the tunnel -> if_vm_iso (every packet, established too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 6 | fwd_vm_iso | if_vm_iso, IPv6 | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 7 | fwd_vm_iso | if_vm_iso -> lan4 (private, CGNAT, link-local, multicast), through the tunnel too | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 8 | fwd_est | ct established,related | accept | - |
+| 9 | fwd_vm_new | if_vm -> wg0-mullvad, ct new | accept + log | HFW-FWD-VM-NEW |
+| 10 | fwd_vm_vpn | if_vm -> wg0-mullvad | accept | - |
+| 11 | fwd_vm_iso | if_vm_iso -> anything else; anything -> if_vm_iso (new, the tunnel too) | deny (counter fwd_vm_lan) | HFW-FWD-VM-LAN |
+| 12 | fwd_vm_cross | if_vm -> if_vm (after fwd_vm_iso: virbr0 <-> virbr0 only) | accept | - |
+| 13 | fwd_vm_lan | if_vm -> anything else (LAN, uplink) | deny | HFW-FWD-VM-LAN |
+| 14 | fwd_in | any other new forwarded flow | deny | HFW-FWD-IN |
 
-- rules 1-3 come before fwd_est: a browsevm flow that began in the tunnel never leaves
+- rules 1-2 (2026-12-21): kvmlan marks host <-> VM connections. A forwarded VM flow with
+  that mark takes Mullvad's route to the main table (uplink), and Mullvad's forward / nat
+  chains accept and masquerade it. Seen 2026-12-20: the host's ICMP errors about a VM
+  flow (RELATED, same conntrack entry) got the kvmlan mark, the rest of the flow went to
+  the uplink and fwd_vm_lan rejected it (the VM's page hung). Fixed in kvmlan (marks on
+  new connections only) and kvmlan-route (VM internet to the tunnel table only); these
+  rules stay as the last stop. Own reject, no `jump enforce`, like out_split.
+- rules 3-4: tunnel MTU 1380 below the bridge MTU 1500. The host's "fragmentation needed"
+  about a VM flow is not marked by kvmlan, so Mullvad's output chain drops it (no path
+  MTU discovery for VMs): both ends of a new VM tcp flow get a segment size that fits
+  the tunnel (SYN-ACK: 1240, fits any tunnel MTU from 1280)
+- rules 5-7 come before fwd_est: a browsevm flow that began in the tunnel never leaves
   another way when the tunnel goes away (its next packets would take the uplink with the
   tunnel address NATed in); Mullvad's own table was the only stop for that before
-- rule 3: the VPN gateway's own services inside the tunnel (resolver, tcp 1337 at a
+- rule 7: the VPN gateway's own services inside the tunnel (resolver, tcp 1337 at a
   connect) and any other private address routed into it are not the internet
   (probe 2026-12-07: the gateway's tcp 1337 and 53 answered the VM before)
 - tests/test_hostfw_forward.py keeps this order

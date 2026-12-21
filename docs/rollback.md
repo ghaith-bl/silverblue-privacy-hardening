@@ -58,7 +58,7 @@ sudo systemctl unmask geoclue.service           # location service usable again
 sudo rm /etc/systemd/system/mullvad-daemon.service.d/50-socket-group.conf
 sudo systemctl daemon-reload && sudo systemctl restart mullvad-daemon
 sudo systemctl disable --now kvmlan              # VMs blocked by Mullvad again (table deleted)
-sudo rm /etc/systemd/system/kvmlan.service /etc/kvmlan.nft && sudo systemctl daemon-reload
+sudo rm /etc/systemd/system/kvmlan.service /etc/kvmlan.nft /usr/local/sbin/kvmlan-route && sudo systemctl daemon-reload
 sudo systemctl stop 'browsevm@*' && sudo systemctl disable --now browsevm-update.timer   # browsevm: VM gone
 sudo virsh undefine browsevm 2>/dev/null   # installs before 2026-12-07 only (later: transient, nothing defined)
 sudo rm /etc/systemd/system/browsevm@.service /etc/systemd/system/browsevm-update.{service,timer}

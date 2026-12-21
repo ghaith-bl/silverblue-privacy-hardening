@@ -12,7 +12,9 @@ Tests run after hardening + reboot. All passed.
 | VM SSH | `ssh toolkit-lab` | OK |
 | VM internet | `curl -sI https://archlinux.org` | `HTTP/2 200` |
 | VM lease, Allow LAN off | `mullvad lan get`; in the VM: `nmcli device status` | `block`; `enp1s0 ... connected` |
-| kvmlan table | `systemctl is-active kvmlan`; `sudo nft list table inet kvmlan` | `active`; chains `kvm_in`, `kvm_out` |
+| kvmlan table | `systemctl is-active kvmlan`; `sudo nft list table inet kvmlan` | `active`; chains `kvm_in`, `kvm_out`, `ct mark set` only with `ct state new` |
+| kvmlan routes | `ip rule` (connected and after `mullvad reconnect`) | per bridge: 32700 `lookup main suppress_prefixlength 0`, 32701 `lookup 1836018789`, 32702 `unreachable` |
+| VM flows never marked | a VM session, then `sudo hostfw counters \| grep -E 'fwd_vm_(split\|mss)'`; `journalctl -k -g 'HFW-FWD-VM-LAN.*MARK=0x6d6f6c65'` | fwd_vm_split 0, fwd_vm_mss grows; no line |
 | browsevm network | `sudo virsh net-info browse`; `sudo virsh net-dumpxml --inactive browse \| grep isolated`; `firewall-cmd --get-zone-of-interface=virbr-browse` (started); `sudo nft list set inet hostfw if_vm_iso`; `sudo firewall-cmd --permanent --policy=browsevm-to-host --list-all` | bridge `virbr-browse`, autostart no; `<port isolated='yes'/>`; `browsevm`; `virbr-browse`; services `dhcp`, one rich rule: DNS to `192.168.123.1` |
 | browsevm guest port isolated | during a session: `bridge -d link show master virbr-browse` | the VM's `vnet` port: `isolated on` |
 | VM via Mullvad | in the VM: `curl https://am.i.mullvad.net/connected` | `You are connected to Mullvad` |
