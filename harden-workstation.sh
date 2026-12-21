@@ -1733,11 +1733,19 @@ EOF
 ## (ct mark 0xf41 + mark 0x6d6f6c65, "Split tunneling with Linux (advanced)") on host <-> VM
 ## packets of MULLVAD_VM_BRIDGES only, own table inet kvmlan: marks only, no accept / drop,
 ## Mullvad's own table not touched. Mark chains between -200 and 0 (Mullvad: lower leaks the
-## tunnel address); here -100. VM internet is forwarded traffic, never marked: tunnel only.
+## tunnel address); here -100. Only a new host <-> VM connection marks its conntrack entry:
+## packets the host sends about a forwarded VM flow (ICMP errors, resets) share that flow's
+## entry, and a mark there sent the rest of the VM flow to the uplink (host 2026-12-20,
+## hostfw rejected it). Forwarded VM traffic is never marked.
+## Policy routing (kvmlan-route): from the bridges, main without default routes, then
+## Mullvad's tunnel table, then unreachable: VM internet only through the tunnel, refused
+## at once while the tunnel is down. Rules sit before Mullvad's (32764-32766); Mullvad
+## removes only its own rules. hostfw (forward) still decides what a VM may reach.
 ## firewalld zone libvirt still decides what a VM may reach on the host.
 sec_kvmlan() {
   local nft=/etc/kvmlan.nft unit=/etc/systemd/system/kvmlan.service
-  local br list="" rules unit_text lan
+  local route=/usr/local/sbin/kvmlan-route
+  local br list="" rules unit_text lan route_text
   if (( ${#MULLVAD_VM_BRIDGES[@]} == 0 )); then
     log "MULLVAD_VM_BRIDGES empty: nothing to do (remove: docs/rollback.md)"; return 0
   fi
@@ -1757,13 +1765,17 @@ table inet kvmlan
 delete table inet kvmlan
 
 table inet kvmlan {
+	# new = a connection between the host and a VM. A forwarded VM flow is never new
+	# here: the host's ICMP errors / resets about it are not marked.
 	chain kvm_in {
 		type filter hook input priority -100; policy accept;
-		iifname { $list } ct mark set 0x00000f41 meta mark set 0x6d6f6c65
+		iifname { $list } ct state new ct mark set 0x00000f41
+		iifname { $list } ct mark 0x00000f41 meta mark set 0x6d6f6c65
 	}
 	chain kvm_out {
 		type route hook output priority -100; policy accept;
-		oifname { $list } ct mark set 0x00000f41 meta mark set 0x6d6f6c65
+		oifname { $list } ct state new ct mark set 0x00000f41
+		oifname { $list } ct mark 0x00000f41 meta mark set 0x6d6f6c65
 	}
 }
 EOF
@@ -1774,7 +1786,47 @@ EOF
   else
     write_file "$nft" 0644 <<<"$rules"
   fi
-  unit_text=$(cat <<'EOF'
+  route_text=$(cat <<'EOF'
+#!/bin/sh
+# kvmlan-route (harden-workstation.sh kvmlan): VM internet only through the tunnel.
+# Per bridge, before Mullvad's rules (32764-32766):
+#   32700  main without default routes (bridges, LAN: hostfw decides)
+#   32701  Mullvad's tunnel table (default dev wg0-mullvad while connected)
+#   32702  unreachable (tunnel down: refused at once, never the uplink)
+# up <bridge>...: old rules at these prefs removed first; down: removed
+set -u
+IP=/usr/sbin/ip
+TABLE=1836018789        # Mullvad's routing table (0x6d6f6c65)
+clear() {
+  for fam in -4 -6; do
+    [ "$fam" = -6 ] && [ ! -e /proc/net/if_inet6 ] && continue
+    for pref in 32700 32701 32702; do
+      n=0
+      while [ $n -lt 64 ] && $IP $fam rule del pref $pref 2>/dev/null; do n=$((n + 1)); done
+    done
+  done
+}
+case ${1:-} in
+  up)
+    shift
+    clear
+    rc=0
+    for br in "$@"; do
+      $IP -4 rule add pref 32700 iif "$br" lookup main suppress_prefixlength 0 || rc=1
+      $IP -4 rule add pref 32701 iif "$br" lookup $TABLE || rc=1
+      $IP -4 rule add pref 32702 iif "$br" unreachable || rc=1
+      [ -e /proc/net/if_inet6 ] || continue          # IPv6 off in the kernel
+      $IP -6 rule add pref 32700 iif "$br" lookup main suppress_prefixlength 0 || rc=1
+      $IP -6 rule add pref 32702 iif "$br" unreachable || rc=1
+    done
+    exit $rc ;;
+  down) clear ;;
+  *) echo "usage: kvmlan-route up <bridge>... | down" >&2; exit 2 ;;
+esac
+EOF
+)
+  write_file "$route" 0755 <<<"$route_text"
+  unit_text=$(cat <<EOF
 [Unit]
 Description=kvmlan - libvirt bridges outside Mullvad's LAN block (nftables table inet kvmlan)
 Documentation=https://mullvad.net/help/split-tunneling-with-linux-advanced
@@ -1787,7 +1839,10 @@ Conflicts=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/kvmlan.nft
+ExecStart=$route up ${MULLVAD_VM_BRIDGES[*]}
 ExecReload=/usr/sbin/nft -f /etc/kvmlan.nft
+ExecReload=$route up ${MULLVAD_VM_BRIDGES[*]}
+ExecStop=-$route down
 ExecStop=/usr/sbin/nft delete table inet kvmlan
 
 [Install]
