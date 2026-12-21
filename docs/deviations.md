@@ -144,8 +144,10 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   forward (VM -> tunnel only, fwd_vm_split). Only a new host <-> VM connection marks its
   conntrack entry; forwarded VM traffic is never marked (2026-12-20: before, the host's
   ICMP errors about a VM flow marked that flow and sent it to the uplink, hostfw
-  rejected it). Policy routing from the bridges (`kvmlan-route`, prefs 32700-32702,
-  before Mullvad's): main without default routes, Mullvad's tunnel table, unreachable.
+  rejected it). Policy routing from the bridges (`kvmlan-route`, prefs 32701-32702):
+  Mullvad's tunnel table, then unreachable, never the main table's default route. No
+  `lookup main suppress_prefixlength 0` rule of ours: Mullvad deletes rules by their
+  attributes and took such a rule for its own at a reconnect (2026-12-21).
   A host program sending to `virbr0` only reaches the VMs.
   Tested 2026-11-04 (runtime table): VM lease + ping to a public address OK; in the VM
   `curl https://am.i.mullvad.net/connected` = connected; `mullvad disconnect` -> same VM

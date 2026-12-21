@@ -58,9 +58,25 @@ class KvmlanRoute(unittest.TestCase):
 
     def test_rule_order(self):
         add = re.findall(r'\$IP -4 rule add pref (\d+) iif "\$br" (.*?) \|\|', self.route)
-        self.assertEqual(add, [('32700', 'lookup main suppress_prefixlength 0'),
-                               ('32701', 'lookup $TABLE'),
+        self.assertEqual(add, [('32701', 'lookup $TABLE'),
                                ('32702', 'unreachable')])
+
+    def test_no_rule_mullvad_takes_for_its_own(self):
+        """Mullvad deletes routing rules by attributes (talpid-routing linux.rs
+        clear_routing_rules): table main + suppress_prefixlength 0, or an inverted
+        fwmark rule. A rule of ours like that was deleted at a reconnect (2026-12-21)."""
+        code = [l for l in self.route.splitlines() if not l.lstrip().startswith('#')]
+        for line in code:
+            self.assertNotIn('suppress_prefixlength', line)
+            self.assertNotIn('fwmark', line)
+            self.assertNotIn('lookup main', line)
+
+    def test_clear_only_iif_rules(self):
+        """down / up remove only rules with iif at our priorities, never a rule by
+        priority alone (Mullvad's land next to ours: kernel default priority)."""
+        self.assertNotRegex(self.route, r'rule del pref \S+ *(2>|\|\||;|$)')
+        for m in re.findall(r'rule del pref \S+ (.*)', self.route):
+            self.assertTrue(m.startswith('iif "$br"'), m)
         self.assertIn('TABLE=1836018789', self.route)
         self.assertEqual(int('0x6d6f6c65', 16), 1836018789)
 
@@ -69,6 +85,7 @@ class KvmlanRoute(unittest.TestCase):
             self.assertLess(int(pref), 32764)
 
     def test_ipv6_unreachable(self):
+        self.assertNotIn('$IP -6 rule add pref 32701', self.route)
         self.assertIn('$IP -6 rule add pref 32702 iif "$br" unreachable', self.route)
 
     def test_unit_runs_it(self):

@@ -58,7 +58,7 @@ table `inet kvmlan`), Allow LAN stays off (docs/deviations.md).
 | kill switch | table `inet mullvad`, policy drop in / out / forward | not touched |
 | split tunneling | `mullvad-exclude` (setuid root), ct mark 0xf41 + mark 0x6d6f6c65 | not accepted -> out_leak |
 | libvirt bridge | blocked while Allow LAN is off | `inet kvmlan` sets the same marks on new host <-> VM connections only; `if_trusted` / `in_vm`; forwarded VM flow with the mark -> fwd_vm_split |
-| VM routing | from the bridges: prefs 32700-32702 (kvmlan-route) before Mullvad's 32764-32766 | main without default routes, table 1836018789, unreachable |
+| VM routing | from the bridges: prefs 32701-32702 (kvmlan-route), before main (32766) | table 1836018789, then unreachable |
 
 - Relay transport carries the mark (only privileged processes can set it, Mullvad
   docs/security.md) -> out_wg.

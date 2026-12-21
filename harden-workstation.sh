@@ -1737,10 +1737,11 @@ EOF
 ## packets the host sends about a forwarded VM flow (ICMP errors, resets) share that flow's
 ## entry, and a mark there sent the rest of the VM flow to the uplink (host 2026-12-20,
 ## hostfw rejected it). Forwarded VM traffic is never marked.
-## Policy routing (kvmlan-route): from the bridges, main without default routes, then
-## Mullvad's tunnel table, then unreachable: VM internet only through the tunnel, refused
-## at once while the tunnel is down. Rules sit before Mullvad's (32764-32766); Mullvad
-## removes only its own rules. hostfw (forward) still decides what a VM may reach.
+## Policy routing (kvmlan-route): from the bridges, Mullvad's tunnel table, then
+## unreachable: VM internet only through the tunnel, refused at once while the tunnel is
+## down, never the main table's default route (uplink). No "main suppress_prefixlength 0"
+## rule of ours: Mullvad deletes rules by attributes and took ours for its own (host
+## 2026-12-21). hostfw (forward) still decides what a VM may reach.
 ## firewalld zone libvirt still decides what a VM may reach on the host.
 sec_kvmlan() {
   local nft=/etc/kvmlan.nft unit=/etc/systemd/system/kvmlan.service
@@ -1789,20 +1790,28 @@ EOF
   route_text=$(cat <<'EOF'
 #!/bin/sh
 # kvmlan-route (harden-workstation.sh kvmlan): VM internet only through the tunnel.
-# Per bridge, before Mullvad's rules (32764-32766):
-#   32700  main without default routes (bridges, LAN: hostfw decides)
+# Per bridge, after Mullvad's own rules, before the main table (32766):
 #   32701  Mullvad's tunnel table (default dev wg0-mullvad while connected)
 #   32702  unreachable (tunnel down: refused at once, never the uplink)
-# up <bridge>...: old rules at these prefs removed first; down: removed
+# No rule with "lookup main suppress_prefixlength 0": Mullvad removes its own rules by
+# their attributes, not by priority, and took such a rule of ours for its own (host
+# 2026-12-21, at a reconnect). Mullvad adds its rules without a priority: the kernel
+# puts them just before the first rule after "local", i.e. before these.
+# up <bridge>...: our rules (iif + these actions) removed first; down: removed.
+# Only rules with iif at these priorities are touched, never Mullvad's.
 set -u
 IP=/usr/sbin/ip
 TABLE=1836018789        # Mullvad's routing table (0x6d6f6c65)
+fams() { echo -4; [ -e /proc/net/if_inet6 ] && echo -6; }
 clear() {
-  for fam in -4 -6; do
-    [ "$fam" = -6 ] && [ ! -e /proc/net/if_inet6 ] && continue
-    for pref in 32700 32701 32702; do
-      n=0
-      while [ $n -lt 64 ] && $IP $fam rule del pref $pref 2>/dev/null; do n=$((n + 1)); done
+  for fam in $(fams); do
+    for br in $($IP "$fam" rule show pref 32701 2>/dev/null |
+                sed -n "s/.* iif \([^ ]*\).* lookup $TABLE.*/\1/p"); do
+      $IP "$fam" rule del pref 32701 iif "$br" lookup $TABLE
+    done
+    for br in $($IP "$fam" rule show pref 32702 2>/dev/null |
+                sed -n 's/.* iif \([^ ]*\).* unreachable.*/\1/p'); do
+      $IP "$fam" rule del pref 32702 iif "$br" unreachable
     done
   done
 }
@@ -1812,11 +1821,9 @@ case ${1:-} in
     clear
     rc=0
     for br in "$@"; do
-      $IP -4 rule add pref 32700 iif "$br" lookup main suppress_prefixlength 0 || rc=1
       $IP -4 rule add pref 32701 iif "$br" lookup $TABLE || rc=1
       $IP -4 rule add pref 32702 iif "$br" unreachable || rc=1
       [ -e /proc/net/if_inet6 ] || continue          # IPv6 off in the kernel
-      $IP -6 rule add pref 32700 iif "$br" lookup main suppress_prefixlength 0 || rc=1
       $IP -6 rule add pref 32702 iif "$br" unreachable || rc=1
     done
     exit $rc ;;
