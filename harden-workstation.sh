@@ -34,6 +34,9 @@ DISABLE_AVAHI="yes"          # "no"  if you use network printers or mDNS discove
 GUEST_TOOLS=(open-vm-tools-desktop open-vm-tools virtualbox-guest-additions spice-vdagent)
                              # guesttools section: VM guest agents removed from the image (rpm-ostree
                              # override remove, next boot) when this machine is not a VM; () = keep
+UNUSED_PACKAGES=(ibus-typing-booster)  # guesttools section: other image packages removed the same way (VM or
+                             # not). ibus-typing-booster: word prediction, learns what is typed; ibus
+                             # started it with no such input source set. () = keep
 ENABLE_NOISY_AUDIT="no"      # "yes" = log every chmod/chown/delete/denied-open by users (very noisy with Steam/Brave)
 MAKE_AUDIT_IMMUTABLE="yes"   # "yes" = audit rules locked until reboot (-e 2): a rule change needs a reboot
 SSH_SERVER="off"             # sshd section: "off" = no SSH server at all: sshd masked, and systemd's own
@@ -554,7 +557,7 @@ disable-microphone=true
 [org/gnome/desktop/notifications]
 show-in-lock-screen=false
 
-[org/gnome/system/dns_sd]
+[org/gnome/system/dns-sd]
 display-local='disabled'
 
 "
@@ -571,7 +574,7 @@ display-local='disabled'
 /org/gnome/desktop/privacy/disable-camera
 /org/gnome/desktop/privacy/disable-microphone
 /org/gnome/desktop/notifications/show-in-lock-screen
-/org/gnome/system/dns_sd/display-local
+/org/gnome/system/dns-sd/display-local
 '
   fi
   if [[ -n $keys ]]; then
@@ -1044,15 +1047,17 @@ sec_services() {
   fi
   if [[ $DISABLE_BLUETOOTH == yes ]]; then
     mask_units bluetooth.service
-    # mpris-proxy (bluez user unit, on for every user): media keys of a Bluetooth headset;
-    # nothing to do without Bluetooth. Masked for every user (a user cannot enable it)
-    if [[ -n $(systemctl --global cat mpris-proxy.service 2>/dev/null | head -n 1) ]] &&
-       [[ $(systemctl --global is-enabled mpris-proxy.service 2>/dev/null || true) != masked* ]]; then
-      if systemctl --global mask mpris-proxy.service >/dev/null 2>&1; then
-        log "mpris-proxy.service (user unit) masked for every user (running ones stop at logout)"
-        changed "masked mpris-proxy.service (global)"
-      else warn "could not mask mpris-proxy.service globally"; fi
-    fi
+  fi
+  # mpris-proxy (bluez user unit, on for every user): media keys of a Bluetooth headset;
+  # nothing to do while bluetooth.service is off (DISABLE_BLUETOOTH, or turned off by hand).
+  # Masked for every user (a user cannot enable it)
+  if [[ $DISABLE_BLUETOOTH == yes || $(unit_state bluetooth.service) != enabled ]] &&
+     [[ -n $(systemctl --global cat mpris-proxy.service 2>/dev/null | head -n 1) ]] &&
+     [[ $(systemctl --global is-enabled mpris-proxy.service 2>/dev/null || true) != masked* ]]; then
+    if systemctl --global mask mpris-proxy.service >/dev/null 2>&1; then
+      log "mpris-proxy.service (user unit) masked for every user (running ones stop at logout)"
+      changed "masked mpris-proxy.service (global)"
+    else warn "could not mask mpris-proxy.service globally"; fi
   fi
   # CIS 2.1 (print server not in use): no printer here; cups-browsed adds printers it finds
   # on the network (CVE-2024-47176 chain: remote code as lp). The packages stay in the image.
@@ -1077,22 +1082,26 @@ sec_services() {
 ## started at every login. Removed from the image with rpm-ostree (new deployment, next boot),
 ## only packages nothing else needs. Their setuid files leave the audit rules in the same go
 ## (55-privileged.rules, loaded at that boot): rules and programs match after one reboot.
+## UNUSED_PACKAGES: other image packages nobody here uses, removed the same way.
 ## Way back: rpm-ostree override reset <package>, then audit-rules after the reboot.
 sec_guesttools() {
   local p f virt removed rules=/etc/audit/rules.d/55-privileged.rules tmp
-  local -a cand=() want=() req=() caps=() gone=() other=() dropped=()
+  local -a pkgs=() cand=() want=() req=() caps=() gone=() other=() dropped=()
 
-  (( ${#GUEST_TOOLS[@]} )) || { log "GUEST_TOOLS empty: guest tools kept"; return 0; }
-  command -v rpm-ostree >/dev/null || { warn "no rpm-ostree: remove ${GUEST_TOOLS[*]} with your package manager"; return 0; }
+  pkgs=("${UNUSED_PACKAGES[@]}")
   virt=$(systemd-detect-virt 2>/dev/null || true)
-  if [[ -n $virt && $virt != none ]]; then warn "this machine is a VM ($virt): guest tools kept"; return 0; fi
+  if (( ${#GUEST_TOOLS[@]} == 0 )); then log "GUEST_TOOLS empty: guest tools kept"
+  elif [[ -n $virt && $virt != none ]]; then warn "this machine is a VM ($virt): guest tools kept"
+  else pkgs+=("${GUEST_TOOLS[@]}"); fi
+  (( ${#pkgs[@]} )) || return 0
+  command -v rpm-ostree >/dev/null || { warn "no rpm-ostree: remove ${pkgs[*]} with your package manager"; return 0; }
 
   # removals already asked for (default deployment: the next boot, or the booted one)
   removed=" $( { rpm-ostree status --json 2>/dev/null | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)["deployments"][0]
 print(" ".join(d.get("requested-base-removals", [])))' 2>/dev/null; } || true) "
-  for p in "${GUEST_TOOLS[@]}"; do
+  for p in "${pkgs[@]}"; do
     if [[ $removed == *" $p "* ]]; then log "$p: removal already in the image"
     elif rpm -q "$p" >/dev/null 2>&1; then cand+=("$p")
     else log "$p: not installed"; fi
@@ -1927,6 +1936,8 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
 Conflicts=shutdown.target
+# /usr/local is a link into /var: not there yet this early without this line (203/EXEC)
+RequiresMountsFor=/var/usrlocal/sbin
 
 [Service]
 Type=oneshot

@@ -235,11 +235,40 @@ faillock_dir "{fl}"
         with open(SCRIPT) as f:
             s = f.read()
         priv = s[s.index('gnome_privacy() {'):s.index('sec_gnome() {')]
-        self.assertIn("[org/gnome/system/dns_sd]\ndisplay-local='disabled'", priv)
-        self.assertIn('/org/gnome/system/dns_sd/display-local\n', priv)
+        self.assertIn("[org/gnome/system/dns-sd]\ndisplay-local='disabled'", priv)
+        self.assertIn('/org/gnome/system/dns-sd/display-local\n', priv)
+        self.assertNotIn('dns_sd', priv)      # gvfs schema org.gnome.system.dns_sd: path dns-sd
         svc = s[s.index('sec_services() {'):s.index('sec_guesttools() {')]
         self.assertIn('systemctl --global mask mpris-proxy.service', svc)
         self.assertLess(svc.index('DISABLE_BLUETOOTH'), svc.index('mpris-proxy'))
+        mp = svc[svc.index('# mpris-proxy'):]
+        self.assertIn('$(unit_state bluetooth.service) != enabled', mp.split('then')[0])
+        self.assertNotIn('fi\n  fi\n', mp[:mp.index('could not mask')])   # not inside the decision
+
+    # --- guesttools: unused packages ---------------------------------------------------
+
+    def guesttools(self, virt, extra=''):
+        return self.bash(
+            'command() { return 0; }; systemd-detect-virt() { echo ' + virt + '; }\n'
+            'rpm() { case "$*" in *--whatrequires*) echo "no package requires x";;\n'
+            '  "-q --provides"*|-ql*) ;; "-q ibus-typing-booster"|"-q spice-vdagent") ;; *) return 1;; esac; }\n'
+            'rpm-ostree() { if [[ $1 == status ]]; then echo "{\\"deployments\\":[{}]}"; else echo "OSTREE $*" >&2; fi; }\n'
+            + extra + 'sec_guesttools')
+
+    def test_unused_packages_removed(self):
+        rc, out = self.guesttools('none')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('OSTREE override remove ibus-typing-booster spice-vdagent', out)
+
+    def test_unused_packages_in_a_vm(self):
+        rc, out = self.guesttools('kvm')
+        self.assertIn('guest tools kept', out)
+        self.assertRegex(out, r'OSTREE override remove ibus-typing-booster\n')
+
+    def test_both_lists_empty(self):
+        rc, out = self.guesttools('none', 'GUEST_TOOLS=(); UNUSED_PACKAGES=()\n')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('OSTREE', out)
 
     # --- qemu bridge helper -----------------------------------------------------------
 

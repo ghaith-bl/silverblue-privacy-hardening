@@ -12,7 +12,7 @@ Tests run after hardening + reboot. All passed.
 | VM SSH | `ssh toolkit-lab` | OK |
 | VM internet | `curl -sI https://archlinux.org` | `HTTP/2 200` |
 | VM lease, Allow LAN off | `mullvad lan get`; in the VM: `nmcli device status` | `block`; `enp1s0 ... connected` |
-| kvmlan table | `systemctl is-active kvmlan`; `sudo nft list table inet kvmlan` | `active`; chains `kvm_in`, `kvm_out`, `ct mark set` only with `ct state new` |
+| kvmlan table | after a reboot: `systemctl is-active kvmlan`; `sudo nft list table inet kvmlan` | `active`; chains `kvm_in`, `kvm_out`, `ct mark set` only with `ct state new` |
 | kvmlan routes | `ip rule` (connected and after `mullvad reconnect`, twice) | per bridge: 32701 `iif <bridge> lookup 1836018789`, 32702 `iif <bridge> unreachable`; Mullvad's own rules just before them (no priority given, the kernel picks), none lost |
 | VM flows never marked | a VM session, then `sudo hostfw counters \| grep -E 'fwd_vm_(split\|mss)'`; `journalctl -k -g 'HFW-FWD-VM-LAN.*MARK=0x6d6f6c65'` | fwd_vm_split 0, fwd_vm_mss grows; no line |
 | browsevm network | `sudo virsh net-info browse`; `sudo virsh net-dumpxml --inactive browse \| grep isolated`; `firewall-cmd --get-zone-of-interface=virbr-browse` (started); `sudo nft list set inet hostfw if_vm_iso`; `sudo firewall-cmd --permanent --policy=browsevm-to-host --list-all` | bridge `virbr-browse`, autostart no; `<port isolated='yes'/>`; `browsevm`; `virbr-browse`; services `dhcp`, one rich rule: DNS to `192.168.123.1` |
@@ -139,6 +139,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | path rules per arch | `sudo auditctl -l \| grep -- '-F path=' \| grep -vc 'arch=b'` | `0` |
 | usermod rule | `readlink -f /usr/sbin/usermod` | `/usr/bin/usermod` (the rule's path `/usr/sbin/usermod` reaches the program) |
 | guesttools | `rpm-ostree status --booted --json \| grep -A5 requested-base-removals`; `rpm -q open-vm-tools open-vm-tools-desktop spice-vdagent`; `ls /etc/xdg/autostart \| grep -iE 'vmware\|vbox\|spice'` | the three names listed; `not installed` each; no autostart file |
+| unused packages | `rpm -q ibus-typing-booster`; `pgrep -f typing-booster` (after the reboot) | `not installed`; nothing |
 | audit rules locked | `sudo auditctl -s \| grep enabled` | `enabled 2` |
 | lock refuses changes | `sudo auditctl -w /tmp -p wa -k test`; `sudo auditctl -l \| wc -l` | error; count unchanged |
 | audit at boot | `grep -o 'audit[^ ]*' /proc/cmdline` | `audit=1`, `audit_backlog_limit=8192` |
@@ -157,7 +158,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | faillock | `faillock --user "$USER"` | empty table |
 | faillock settings | `grep -vE '^#\|^$' /etc/security/faillock.conf`; `ls -dZ /var/log/faillock` | `deny = 3`, `fail_interval = 900`, `unlock_time = 900`, `dir = /var/log/faillock`, `silent`, `audit`, `even_deny_root`; `root root ... faillog_t` |
 | su adds no failure | as null: `su -c true <admin>` (any input), then `sudo faillock --user <admin>` | `Permission denied` at once, no password prompt; no new record |
-| small cleanups | `systemctl --global is-enabled mpris-proxy.service`; `authselect current`; `gsettings get org.gnome.system.dns_sd display-local` | `masked`; no `with-mdns4` / `with-mdns6`; `'disabled'` (locked) |
+| small cleanups | `systemctl --global is-enabled mpris-proxy.service`; `authselect current`; `gsettings get org.gnome.system.dns_sd display-local` (schema of gvfs, path `/org/gnome/system/dns-sd/`) | `masked`; no `with-mdns4` / `with-mdns6`; `'disabled'` (locked) |
 | bridge helper | `cat /etc/qemu/bridge.conf`; as null: `/usr/libexec/qemu-bridge-helper --br=virbr0 --fd=0` | `deny all`; `access denied by acl file` |
 | su blocked | `su -` | `Permission denied` |
 | sudo works | `sudo -k && sudo true` | OK |

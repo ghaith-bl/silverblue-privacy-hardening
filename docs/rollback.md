@@ -20,6 +20,7 @@ sudo systemctl unmask sshd-unix-local.socket     # next boot (needs both lines)
 sudo systemctl unmask cups.socket cups.path cups.service cups-browsed.service   # printing back (PRINTING=on)
 sudo systemctl unmask avahi-daemon.socket avahi-daemon.service passim.service   # mDNS + fwupd's LAN cache
                                                  # back (DISABLE_AVAHI=no)
+sudo rpm-ostree override reset ibus-typing-booster   # guesttools (UNUSED_PACKAGES): back at the next boot
 sudo rpm-ostree override reset open-vm-tools-desktop open-vm-tools spice-vdagent   # guesttools: back at the
                                                  # next boot, its setuid rule too (audit-privileged-sync)
 sudo systemctl disable --now aidecheck.timer     # integrity: no daily check (database stays;

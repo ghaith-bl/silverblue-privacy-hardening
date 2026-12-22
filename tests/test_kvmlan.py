@@ -93,6 +93,24 @@ class KvmlanRoute(unittest.TestCase):
         self.assertIn('ExecReload=$route up ${MULLVAD_VM_BRIDGES[*]}', self.unit)
         self.assertIn('ExecStop=-$route down', self.unit)
 
+    def test_usr_local_mounted_first(self):
+        """/usr/local is a link into /var on Silverblue: a unit this early that runs a
+        program there must wait for /var (203/EXEC at boot, 2026-12-21)."""
+        root = os.path.dirname(SCRIPT)
+        units = [self.unit.replace('$route', '/usr/local/sbin/kvmlan-route')]
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x != '.git']
+            for n in files:
+                if n.endswith('.service'):
+                    with open(os.path.join(d, n), encoding='utf-8') as f:
+                        units.append(f.read())
+        seen = 0
+        for u in units:
+            if 'DefaultDependencies=no' in u and re.search(r'^Exec\w+=\S*/usr/local/', u, re.M):
+                seen += 1
+                self.assertRegex(u, r'(?m)^RequiresMountsFor=.*/var/usrlocal/sbin')
+        self.assertGreaterEqual(seen, 3)
+
 
 if __name__ == '__main__':
     unittest.main()
