@@ -1,0 +1,130 @@
+// polkit allow list (harden-workstation.sh polkit): read before every packaged rule, decides
+// for the admin group and the daily user.
+//   wheel       every action asks the admin password, each time (packaged rules said yes to
+//               package installs, firewall and network changes)
+//   daily user  the lists below = yes, never more than the package's own default gives the
+//               active session (plus signed updates); units: only the launcher rules of this
+//               machine (then zz-local-deny.rules); everything else = no at once: no admin
+//               password prompt in the desktop session (NIST SP 800-53 SC-11)
+//   others      system services, login screen: not decided here
+// An action new with an update is "no" for the daily user until it is added here.
+// Way back: delete the file (polkitd reads the folder again by itself).
+var DAILY = ["@DAILY@"];
+
+// yes in the local active session
+var ACTIVE = [
+    // power of the own session (not with other sessions open)
+    "org.freedesktop.login1.power-off",
+    "org.freedesktop.login1.reboot",
+    "org.freedesktop.login1.suspend",
+    // saved networks on / off, no new or changed profile
+    "org.freedesktop.NetworkManager.enable-disable-network",
+    "org.freedesktop.NetworkManager.enable-disable-wifi",
+    "org.freedesktop.NetworkManager.enable-disable-statistics",
+    // flash drives; no loop device, format or passphrase change
+    "org.freedesktop.udisks2.filesystem-mount",
+    "org.freedesktop.udisks2.encrypted-unlock",
+    "org.freedesktop.udisks2.eject-media",
+    "org.freedesktop.udisks2.power-off-drive",
+    "org.freedesktop.udisks2.ata-standby",
+    "org.freedesktop.udisks2.ata-smart-update",
+    "org.freedesktop.udisks2.nvme-smart-update",
+    "org.freedesktop.udisks2.rescan",
+    "org.freedesktop.udisks2.cancel-job",
+    // signed updates
+    "org.projectatomic.rpmostree1.upgrade",
+    "org.projectatomic.rpmostree1.repo-refresh",
+    "org.projectatomic.rpmostree1.client-management",
+    "org.freedesktop.Flatpak.app-update",
+    "org.freedesktop.Flatpak.runtime-update",
+    "org.freedesktop.Flatpak.runtime-install",
+    "org.freedesktop.Flatpak.appstream-update",
+    "org.freedesktop.Flatpak.metadata-update",
+    "org.freedesktop.fwupd.update-internal-trusted",
+    "org.freedesktop.fwupd.update-hotplug-trusted",
+    "org.freedesktop.fwupd.verify-update",
+    "org.freedesktop.fwupd.refresh-remote",
+    "org.freedesktop.fwupd.get-remotes",
+    "org.freedesktop.fwupd.clear-results",
+    "org.freedesktop.fwupd.modify-device",
+    // desktop hardware
+    "org.freedesktop.UPower.PowerProfiles.switch-profile",
+    "org.freedesktop.UPower.PowerProfiles.hold-profile",
+    "org.freedesktop.UPower.enable-charging-limit",
+    "org.gnome.settings-daemon.plugins.power.backlight-helper",
+    "org.freedesktop.color-manager.create-device",
+    "org.freedesktop.color-manager.create-profile",
+    "org.freedesktop.color-manager.delete-device",
+    "org.freedesktop.color-manager.delete-profile",
+    "org.freedesktop.color-manager.modify-device",
+    "org.freedesktop.color-manager.modify-profile",
+    "net.hadess.SensorProxy.claim-sensor"
+];
+
+// yes in the local session, also while another console is in front
+var LOCAL = [
+    "org.freedesktop.login1.inhibit-block-shutdown",
+    "org.freedesktop.login1.inhibit-block-sleep",
+    "org.freedesktop.login1.inhibit-handle-power-key",
+    "org.freedesktop.login1.inhibit-handle-suspend-key",
+    "org.freedesktop.login1.inhibit-handle-hibernate-key",
+    "org.freedesktop.login1.inhibit-handle-lid-switch",
+    "org.freedesktop.login1.inhibit-handle-reboot-key",
+    "org.freedesktop.login1.chvt",
+    "org.freedesktop.NetworkManager.network-control",
+    "org.freedesktop.NetworkManager.wifi.scan",
+    "org.freedesktop.RealtimeKit1.acquire-high-priority",
+    "org.freedesktop.RealtimeKit1.acquire-real-time"
+];
+
+// yes always: delay locks, own account data, read only
+var ALWAYS = [
+    "org.freedesktop.login1.inhibit-delay-shutdown",
+    "org.freedesktop.login1.inhibit-delay-sleep",
+    "org.freedesktop.login1.inhibit-block-idle",
+    "org.freedesktop.accounts.change-own-user-data",
+    "com.endlessm.ParentalControls.AppFilter.ReadOwn",
+    "com.endlessm.ParentalControls.SessionLimits.ReadOwn",
+    "com.endlessm.ParentalControls.AccountInfo.ReadOwn",
+    "org.fedoraproject.FirewallD1.info",
+    "org.fedoraproject.FirewallD1.config.info",
+    "org.fedoraproject.FirewallD1.direct.info",
+    "org.fedoraproject.FirewallD1.policies.info",
+    "org.libvirt.unix.monitor",
+    "com.redhat.tuned.active_profile",
+    "com.redhat.tuned.profile_mode",
+    "com.redhat.tuned.post_loaded_profile",
+    "com.redhat.tuned.is_running",
+    "com.redhat.tuned.profile_info",
+    "com.redhat.tuned.profiles",
+    "com.redhat.tuned.profiles2",
+    "com.redhat.tuned.recommend_profile",
+    "com.redhat.tuned.verify_profile",
+    "com.redhat.tuned.verify_profile_ignore_missing",
+    "com.redhat.tuned.get_instances",
+    "com.redhat.tuned.instance_get_devices"
+];
+
+polkit.addRule(function(action, subject) {
+    var R = polkit.Result, id = action.id, yes;
+    if (DAILY.indexOf(subject.user) >= 0) {
+        if (id == "org.freedesktop.systemd1.manage-units") {
+            // a transient unit under a launcher's name asks with the same unit and verb
+            if (String(action.lookup("polkit.message")).indexOf("transient") >= 0) {
+                return R.NO;
+            }
+            return R.NOT_HANDLED;
+        }
+        yes = ALWAYS.indexOf(id) >= 0 ||
+              (LOCAL.indexOf(id) >= 0 && subject.local) ||
+              (ACTIVE.indexOf(id) >= 0 && subject.local && subject.active);
+        if (yes && ACTIVE.indexOf(id) >= 0) {
+            polkit.log("allowlist: yes " + id + " pid " + subject.pid);
+        }
+        return yes ? R.YES : R.NO;
+    }
+    if (subject.isInGroup("wheel")) {
+        return R.AUTH_ADMIN;
+    }
+    return R.NOT_HANDLED;
+});

@@ -11,6 +11,7 @@ faillock --user <user> --reset                   # from a root shell, if locked 
 sudo sed -i '/^dir = /d' /etc/security/faillock.conf   # tally back in /run/faillock (cleared at boot)
 sudo sed -i 's/^auth\([[:space:]]*\)requisite\([[:space:]]*pam_wheel\)/auth\1required\2/' /etc/pam.d/su   # su gate as CIS writes it
 sudo cp /var/backups/hardening/<time>/etc/qemu/bridge.conf /etc/qemu/   # qemu bridge helper ACL before svirt
+sudo rm /etc/polkit-1/rules.d/10-local-allowlist.rules /etc/polkit-1/rules.d/zz-local-deny.rules   # polkit: package defaults again, at once
 sudo systemctl --global unmask mpris-proxy.service   # Bluetooth media keys for every user again
 sudo authselect enable-feature with-mdns4 && sudo authselect apply-changes   # .local names (needs avahi)
 sudo sed -i 's/^minlen = .*/minlen = 14/' /etc/security/pwquality.conf   # pam: CIS length (new passwords)

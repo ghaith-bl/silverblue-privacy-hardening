@@ -141,7 +141,7 @@ fi
 
 # created by the first backup of a run only: a run that replaces nothing leaves no folder
 BACKUP_ROOT="/var/backups/hardening/$(date +%Y%m%d-%H%M%S)"
-SECTIONS=(sysctl modules coredump journald gnome sudo pam pwage su accounts services guesttools loopback cron sshd auditd audit-rules perms mic netprivacy mullvad kvmlan browsevm svirt usbguard appunit time autoupdate kargs homelock ids logseal integrity)
+SECTIONS=(sysctl modules coredump journald gnome sudo pam pwage su accounts polkit services guesttools loopback cron sshd auditd audit-rules perms mic netprivacy mullvad kvmlan browsevm svirt usbguard appunit time autoupdate kargs homelock ids logseal integrity)
 CUR_SECTION=""      # the section running now (error report, change list)
 CHANGE_LOG=""       # file: one line "<section> TAB <what>" per change (pipelines run
                     # functions in a subshell: a variable would lose their changes)
@@ -1037,6 +1037,34 @@ sec_accounts() {
   log "sectop: from $a: sudo ./install.sh --desktop-user $d"
   log "check: sudo tools/check-accounts.sh $a $d   (0 FAIL)"
 }
+
+## polkit: packaged rules give wheel YES without a password for package installs, firewall and
+## network changes, and the default policy gives the active session more than it needs
+## (udisks loop-setup / modify-device: the CVE-2025-6019 path). Default deny for the daily
+## user, admin password every time for wheel: polkit/10-local-allowlist.rules, read before
+## the packaged rules, + zz-local-deny.rules, read last.
+sec_polkit() {
+  local src f d=/etc/polkit-1/rules.d tmp
+  src="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/polkit"
+  if [[ -z $ADMIN_USER || -z $DAILY_USER ]]; then
+    log "ADMIN_USER / DAILY_USER empty: one account, nothing to do"; return 0
+  fi
+  [[ $DAILY_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { warn "DAILY_USER: name not usable - skipped"; return 0; }
+  # the daily user still in wheel: the list would take the only admin's rights
+  if [[ $ADMIN_USER == "$DAILY_USER" ]] || in_wheel "$DAILY_USER" || ! in_wheel "$ADMIN_USER"; then
+    warn "the admin must be in wheel, the daily user not (accounts section first) - skipped"; return 0
+  fi
+  for f in 10-local-allowlist.rules zz-local-deny.rules; do
+    [[ -f $src/$f ]] || die "$src/$f missing (run from the repo)"
+  done
+  for f in zz-local-deny.rules 10-local-allowlist.rules; do
+    tmp=$(mktemp)
+    sed "s/@DAILY@/$DAILY_USER/g" "$src/$f" > "$tmp"
+    write_file "$d/$f" 0644 < "$tmp"
+    rm -f "$tmp"
+  done
+}
+in_wheel() { [[ " $(id -nG "$1" 2>/dev/null) " == *" wheel "* ]]; }
 
 sec_services() {
   mask_units rpcbind.socket rpcbind.service nfs-server.service
@@ -3270,6 +3298,7 @@ run_sections() {
       pwage)       sec_pwage ;;
       su)          sec_su ;;
       accounts)    sec_accounts ;;
+      polkit)      sec_polkit ;;
       services)    sec_services ;;
       guesttools)  sec_guesttools ;;
       loopback)    sec_loopback ;;

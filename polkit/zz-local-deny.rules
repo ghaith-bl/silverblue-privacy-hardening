@@ -1,0 +1,8 @@
+// last polkit rule (harden-workstation.sh polkit): a unit request of the daily user that no
+// launcher rule answered = no, instead of the package default (an admin password prompt).
+polkit.addRule(function(action, subject) {
+    if (["@DAILY@"].indexOf(subject.user) >= 0) {
+        return polkit.Result.NO;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

@@ -158,6 +158,9 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | faillock | `faillock --user "$USER"` | empty table |
 | faillock settings | `grep -vE '^#\|^$' /etc/security/faillock.conf`; `ls -dZ /var/log/faillock` | `deny = 3`, `fail_interval = 900`, `unlock_time = 900`, `dir = /var/log/faillock`, `silent`, `audit`, `even_deny_root`; `root root ... faillog_t` |
 | su adds no failure | as null: `su -c true <admin>` (any input), then `sudo faillock --user <admin>` | `Permission denied` at once, no password prompt; no new record |
+| polkit, daily user (desktop terminal) | `pkcheck --action-id org.freedesktop.udisks2.loop-setup --process $$; echo $?`, same with `org.freedesktop.udisks2.filesystem-mount` | `1` (refused, no prompt); `0` |
+| polkit, admin (text console) | `pkcheck --action-id org.projectatomic.rpmostree1.upgrade --process $$; echo $?` | `2` (password needed) |
+| polkit files | `sudo harden-check --accept-polkit` | `nothing changed since the last accept` |
 | small cleanups | `systemctl --global is-enabled mpris-proxy.service`; `authselect current`; `gsettings get org.gnome.system.dns_sd display-local` (schema of gvfs, path `/org/gnome/system/dns-sd/`) | `masked`; no `with-mdns4` / `with-mdns6`; `'disabled'` (locked) |
 | bridge helper | `cat /etc/qemu/bridge.conf`; as null: `/usr/libexec/qemu-bridge-helper --br=virbr0 --fd=0` | `deny all`; `access denied by acl file` |
 | su blocked | `su -` | `Permission denied` |

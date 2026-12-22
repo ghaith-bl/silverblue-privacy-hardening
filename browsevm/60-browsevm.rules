@@ -10,6 +10,10 @@ polkit.addRule(function(action, subject) {
         subject.user != "@USER@") {
         return polkit.Result.NOT_HANDLED;
     }
+    // a transient unit (its own commands, as root) under this name: same unit and verb
+    if (String(action.lookup("polkit.message")).indexOf("transient") >= 0) {
+        return polkit.Result.NO;
+    }
     if (action.lookup("verb") == "stop") {
         return polkit.Result.YES;
     }

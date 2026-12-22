@@ -12,6 +12,7 @@ Installed root-owned in /usr/local/sbin by harden-workstation.sh integrity. Neve
                           of that list takes exactly that database as the new baseline
                           (only the admin accepts: the daily user can never take a change
                           in by itself)
+  harden-check --accept-polkit   admin: list the polkit changes, take them after a y
   harden-check --list     every change of the last aide report, one per line: group, kind,
                           path (admin scripts explain the "other" ones before an accept)
 
@@ -19,7 +20,7 @@ Checks: aide (files changed since the last accept, grouped: from an OS update / 
 / other),
 boot-image (kernel + initramfs in /boot = the copy in the image: the initramfs is not
 covered by Secure Boot), sudoers, auditd-conf, audit-loaded, accounts, firewalld-conf,
-bpf-jit, applied. RESULT is read by sectop (posture row harden-check): root-owned,
+bpf-jit, polkit (rules files and actions as accepted), applied. RESULT is read by sectop (posture row harden-check): root-owned,
 group sectop, one line per check, then its items. No names of accounts in it.
 """
 
@@ -66,6 +67,13 @@ AUDITD_WANT = {"disk_error_action": "SYSLOG", "space_left_action": "SYSLOG",
                "admin_space_left_action": "SUSPEND", "disk_full_action": "SUSPEND",
                "max_log_file_action": "ROTATE", "max_log_file": "32", "num_logs": "40"}
 DEFAULT_ZONE = "drop"
+# polkit's folders (polkitd reads all of them); a packaged rule can say yes without a password
+POLKIT_RULES = ("/etc/polkit-1/rules.d", "/run/polkit-1/rules.d",
+                "/usr/local/share/polkit-1/rules.d", "/usr/share/polkit-1/rules.d")
+POLKIT_ACTIONS = ("/etc/polkit-1/actions", "/run/polkit-1/actions",
+                  "/usr/local/share/polkit-1/actions", "/usr/share/polkit-1/actions")
+POLKIT_ACCEPTED = STATE + "/polkit.accepted"
+POLKIT_OWNER = 0                 # owner of rules / action files (tests: their own uid)
 BPF_JIT_WANT = "2"
 # written again by every new deployment (inputs from the image): an update explains them
 # audit.rules (+ .prev): augenrules at the boot into a new deployment, after
@@ -627,6 +635,124 @@ def check_bpf_jit() -> Check:
     return c.set(st, f"net.core.bpf_jit_harden = {have}" + ("" if st == "pass" else f", want {BPF_JIT_WANT}"))
 
 
+def polkit_state() -> tuple:
+    """({key: value}, [bad files]). Keys: "rule <path>" = sha256, "action <id>" = its
+    defaults (any inactive active) and the program pkexec runs for it: a new translation
+    in an update is no change. Bad: not a root-owned file, or writable by others."""
+    import xml.etree.ElementTree as ET
+    state, bad = {}, []
+    for dirs, suffix in ((POLKIT_RULES, ".rules"), (POLKIT_ACTIONS, ".policy")):
+        for d in dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except FileNotFoundError:
+                continue
+            for n in names:
+                if not n.endswith(suffix):
+                    continue
+                path = os.path.join(d, n)
+                st = os.stat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != POLKIT_OWNER or st.st_mode & 0o022:
+                    bad.append(f"{path}: owner uid {st.st_uid}, mode {stat.S_IMODE(st.st_mode):o}")
+                if suffix == ".rules":
+                    state["rule " + clean(path)] = sha256_file(path)
+                    continue
+                try:
+                    root = ET.parse(path).getroot()
+                except ET.ParseError:
+                    bad.append(f"{path}: not readable as XML")
+                    continue
+                for a in root.iter("action"):
+                    dflt = a.find("defaults")
+                    val = [((dflt.findtext("allow_" + k) if dflt is not None else None) or "no").strip()
+                           for k in ("any", "inactive", "active")]
+                    val += [(x.text or "").strip() for x in a.iter("annotate")
+                            if x.get("key") == "org.freedesktop.policykit.exec.path"]
+                    state["action " + clean(a.get("id", "?"))] = clean(" ".join(val))
+    return state, bad
+
+
+def polkit_diff(old: dict, new: dict) -> list:
+    out = []
+    for k in sorted(old.keys() | new.keys()):
+        if k not in old:
+            out.append(f"+ {k}" + (f": {new[k]}" if k.startswith("action ") else ""))
+        elif k not in new:
+            out.append(f"- {k}")
+        elif old[k] != new[k]:
+            out.append(f"~ {k}" + (f": {old[k]} -> {new[k]}" if k.startswith("action ") else ""))
+    return out
+
+
+def read_polkit_accepted() -> dict | None:
+    try:
+        lines = read(POLKIT_ACCEPTED).splitlines()
+    except FileNotFoundError:
+        return None
+    return dict(ln.split("\t", 1) for ln in lines if "\t" in ln)
+
+
+def check_polkit() -> Check:
+    """Rules files and actions as the admin accepted them: an update that adds a rule (or a
+    default that says yes) is seen before it is trusted (allow list: polkit section)."""
+    c = Check("polkit")
+    try:
+        new, bad = polkit_state()
+        old = read_polkit_accepted()
+    except OSError as e:
+        return c.set("unknown", f"{e.filename}: {e.strerror}")
+    rules = sum(k.startswith("rule ") for k in new)
+    for b in bad:
+        c.item(b)
+    if old is None:
+        return c.set("fail", "no accepted list: sudo harden-check --accept-polkit")
+    diff = polkit_diff(old, new)
+    for x in diff:
+        c.item(x)
+    if bad or diff:
+        return c.set("fail", f"{len(diff)} changes, {len(bad)} bad files: "
+                             "sudo harden-check --accept-polkit")
+    return c.set("pass", f"{rules} rules files, {len(new) - rules} actions as accepted")
+
+
+def do_accept_polkit() -> int:
+    try:
+        new, bad = polkit_state()
+        old = read_polkit_accepted()
+    except OSError as e:
+        print(f"harden-check --accept-polkit: {e.filename}: {e.strerror}", file=sys.stderr)
+        return 1
+    if bad:
+        print("\n".join(["not accepted, fix these files first:"] + ["  " + b for b in bad]))
+        return 1
+    diff = polkit_diff(old, new) if old is not None else []
+    if old is None:
+        rules = [k for k in sorted(new) if k.startswith("rule ")]
+        print(f"first list: {len(rules)} rules files, {len(new) - len(rules)} actions")
+        print("\n".join("  " + r for r in rules))
+    elif not diff:
+        print("polkit: nothing changed since the last accept")
+        return 0
+    else:
+        print(f"polkit: {len(diff)} changes since the last accept (+ new, - gone, ~ changed;")
+        print("an action's values: any, inactive, active session):")
+        print("\n".join("  " + x for x in diff))
+    if ask_line("accept? [y/N]") not in ("y", "yes"):
+        print("not accepted")
+        return 1
+    if polkit_state()[0] != new:
+        print("changed while you read the list: run again")
+        return 1
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".polkit.")
+    with os.fdopen(fd, "w") as f:
+        f.write("".join(f"{k}\t{v}\n" for k, v in sorted(new.items())))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, POLKIT_ACCEPTED)
+    print(f"accepted: {POLKIT_ACCEPTED} (sectop shows it after the next check: "
+          f"sudo systemctl start {AIDECHECK})")
+    return 0
+
+
 def check_applied() -> Check:
     c = Check("applied")
     try:
@@ -696,7 +822,7 @@ def all_checks(now: float) -> list:
     for cid, fn in (("aide", lambda: check_aide(now, booted)), ("boot-image", check_boot_image),
                     ("sudoers", check_sudoers), ("auditd-conf", check_auditd_conf),
                     ("audit-loaded", check_audit_loaded), ("accounts", check_accounts),
-                    ("firewalld-conf", check_firewalld_conf), ("bpf-jit", check_bpf_jit),
+                    ("firewalld-conf", check_firewalld_conf), ("bpf-jit", check_bpf_jit), ("polkit", check_polkit),
                     ("applied", check_applied)):
         try:
             checks.append(fn())
@@ -1062,9 +1188,11 @@ def main(argv: list) -> int:
         return do_init()
     if argv == ["--accept"]:
         return do_accept()
+    if argv == ["--accept-polkit"]:
+        return do_accept_polkit()
     if argv == ["--list"]:
         return do_list()
-    print("usage: harden-check [--init | --accept | --list]", file=sys.stderr)
+    print("usage: harden-check [--init | --accept | --accept-polkit | --list]", file=sys.stderr)
     return 2
 
 
