@@ -554,6 +554,9 @@ disable-microphone=true
 [org/gnome/desktop/notifications]
 show-in-lock-screen=false
 
+[org/gnome/system/dns_sd]
+display-local='disabled'
+
 "
     locks+='/org/gnome/desktop/privacy/remember-recent-files
 /org/gnome/desktop/privacy/recent-files-max-age
@@ -568,6 +571,7 @@ show-in-lock-screen=false
 /org/gnome/desktop/privacy/disable-camera
 /org/gnome/desktop/privacy/disable-microphone
 /org/gnome/desktop/notifications/show-in-lock-screen
+/org/gnome/system/dns_sd/display-local
 '
   fi
   if [[ -n $keys ]]; then
@@ -690,6 +694,16 @@ sec_pam() {
     else
       warn "with-fingerprint is enabled: failed fingerprint reads can count toward faillock lockouts"
     fi
+  fi
+  # nss-mdns (with-mdns4 / with-mdns6): .local names through avahi, which is masked here
+  # (DISABLE_AVAHI): the hosts line only waits for it. Off unless avahi is kept
+  if [[ $DISABLE_AVAHI == yes ]]; then
+    for feat in with-mdns4 with-mdns6; do
+      if [[ $current == *" $feat "* ]]; then
+        authselect disable-feature "$feat" >/dev/null
+        log "authselect: disabled $feat (avahi masked)"; changed "authselect -$feat"
+      fi
+    done
   fi
   for feat in with-faillock with-pwhistory without-nullok; do
     if [[ $current == *" $feat "* ]]; then
@@ -1028,7 +1042,18 @@ sec_services() {
   if [[ $DISABLE_AVAHI == yes ]]; then
     mask_units avahi-daemon.socket avahi-daemon.service passim.service
   fi
-  if [[ $DISABLE_BLUETOOTH == yes ]]; then mask_units bluetooth.service; fi
+  if [[ $DISABLE_BLUETOOTH == yes ]]; then
+    mask_units bluetooth.service
+    # mpris-proxy (bluez user unit, on for every user): media keys of a Bluetooth headset;
+    # nothing to do without Bluetooth. Masked for every user (a user cannot enable it)
+    if [[ -n $(systemctl --global cat mpris-proxy.service 2>/dev/null | head -n 1) ]] &&
+       [[ $(systemctl --global is-enabled mpris-proxy.service 2>/dev/null || true) != masked* ]]; then
+      if systemctl --global mask mpris-proxy.service >/dev/null 2>&1; then
+        log "mpris-proxy.service (user unit) masked for every user (running ones stop at logout)"
+        changed "masked mpris-proxy.service (global)"
+      else warn "could not mask mpris-proxy.service globally"; fi
+    fi
+  fi
   # CIS 2.1 (print server not in use): no printer here; cups-browsed adds printers it finds
   # on the network (CVE-2024-47176 chain: remote code as lp). The packages stay in the image.
   if [[ $PRINTING == off ]]; then

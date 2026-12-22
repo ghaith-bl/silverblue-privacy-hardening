@@ -498,11 +498,11 @@ class GnomePrivacy(unittest.TestCase):
                      'remove-old-temp-files=true', 'old-files-age=uint32 1',
                      'remember-app-usage=false', 'hide-identity=true', 'disable-microphone=true',
                      'report-technical-problems=false', 'send-software-usage-stats=false',
-                     'show-in-lock-screen=false'):
+                     'show-in-lock-screen=false', "display-local='disabled'"):
             self.assertIn(line, kf.splitlines())
-        self.assertTrue(kf.endswith('false\n'))
+        self.assertTrue(kf.endswith("'disabled'\n"))
         locks = read(os.path.join(self.d, 'db/local.d/locks/91-privacy')).splitlines()
-        self.assertEqual(len(locks), 15)
+        self.assertEqual(len(locks), 16)
         # every lock names a key of the keyfile: /<section>/<key>
         sec, keys = '', set()
         for line in kf.splitlines():

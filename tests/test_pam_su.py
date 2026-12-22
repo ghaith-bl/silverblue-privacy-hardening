@@ -213,6 +213,34 @@ faillock_dir "{fl}"
         rc, out = self.su(self.read('su'))                    # second run
         self.assertIn('already restricted (requisite)', out)
 
+    # --- small cleanups (2026-12-22) ------------------------------------------------
+
+    def test_mdns_off_with_avahi_masked(self):
+        stubs = (f'authselect() {{ echo "authselect $*" >> "{self.d}/as.log"; '
+                 'case $1 in check) return 0;; current) echo "local with-faillock with-pwhistory '
+                 'without-nullok with-mdns4";; list-features) printf "%s\\n" with-faillock;; esac; }\n'
+                 'set_kv() { :; }; set_flag() { :; }; faillock_dir() { :; }\n'
+                 'commit_file() { rm -f "$2"; }\n')
+        rc, out = self.bash(stubs + 'DISABLE_AVAHI=yes; sec_pam')
+        self.assertEqual(rc, 0, out)
+        log = self.read('as.log')
+        self.assertIn('authselect disable-feature with-mdns4', log)
+        self.assertNotIn('disable-feature with-mdns6', log)           # not on: left alone
+        self.assertIn('authselect apply-changes', log)
+        os.remove(os.path.join(self.d, 'as.log'))
+        rc, out = self.bash(stubs + 'DISABLE_AVAHI=no; sec_pam')
+        self.assertNotIn('with-mdns4', self.read('as.log').replace('current', ''))
+
+    def test_dns_sd_and_mpris_in_the_script(self):
+        with open(SCRIPT) as f:
+            s = f.read()
+        priv = s[s.index('gnome_privacy() {'):s.index('sec_gnome() {')]
+        self.assertIn("[org/gnome/system/dns_sd]\ndisplay-local='disabled'", priv)
+        self.assertIn('/org/gnome/system/dns_sd/display-local\n', priv)
+        svc = s[s.index('sec_services() {'):s.index('sec_guesttools() {')]
+        self.assertIn('systemctl --global mask mpris-proxy.service', svc)
+        self.assertLess(svc.index('DISABLE_BLUETOOTH'), svc.index('mpris-proxy'))
+
     # --- qemu bridge helper -----------------------------------------------------------
 
     def test_bridge_acl_deny_all(self):
