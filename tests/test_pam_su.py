@@ -221,14 +221,19 @@ faillock_dir "{fl}"
                  'without-nullok with-mdns4";; list-features) printf "%s\\n" with-faillock;; esac; }\n'
                  'set_kv() { :; }; set_flag() { :; }; faillock_dir() { :; }\n'
                  'commit_file() { rm -f "$2"; }\n')
-        rc, out = self.bash(stubs + 'DISABLE_AVAHI=yes; sec_pam')
+        # the section's files in the temp dir: a machine without them (the CI) is the same
+        here = [('sec_pam', '/etc/security', self.d)]
+        self.write('pwquality.conf', '# enforce_for_root\n')
+        rc, out = self.bash(stubs + 'DISABLE_AVAHI=yes; sec_pam', subst=here)
         self.assertEqual(rc, 0, out)
         log = self.read('as.log')
         self.assertIn('authselect disable-feature with-mdns4', log)
         self.assertNotIn('disable-feature with-mdns6', log)           # not on: left alone
         self.assertIn('authselect apply-changes', log)
+        self.assertIn('\nenforce_for_root\n', self.read('pwquality.conf'))
         os.remove(os.path.join(self.d, 'as.log'))
-        rc, out = self.bash(stubs + 'DISABLE_AVAHI=no; sec_pam')
+        rc, out = self.bash(stubs + 'DISABLE_AVAHI=no; sec_pam', subst=here)
+        self.assertEqual(rc, 0, out)
         self.assertNotIn('with-mdns4', self.read('as.log').replace('current', ''))
 
     def test_dns_sd_and_mpris_in_the_script(self):
