@@ -108,6 +108,15 @@ class Files(unittest.TestCase):
                     'boot-loader', 'firmware-setup'):
             self.assertFalse([i for i in ids if bad in i], bad)
 
+    def test_newer_and_older_names(self):
+        """brightness and the power mode: GNOME / tuned-ppd changed the action names"""
+        ids = re.findall(r'^    "([^"]+)"', read(EARLY), re.M)
+        self.assertIn('org.gnome.mutter.backlight-helper', ids)
+        self.assertIn('org.gnome.settings-daemon.plugins.power.backlight-helper', ids)
+        for verb in ('switch', 'hold', 'release'):
+            for p in ('net.hadess.PowerProfiles', 'org.freedesktop.UPower.PowerProfiles'):
+                self.assertIn(f'{p}.{verb}-profile', ids)
+
     def test_first_and_last(self):
         names = ['org.freedesktop.a.rules', '49-x.rules', '50-default.rules', 'systemd-y.rules',
                  os.path.basename(EARLY), os.path.basename(LATE)]
