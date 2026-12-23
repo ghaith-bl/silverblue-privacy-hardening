@@ -183,6 +183,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | password age | `sudo chage -l <user>`; `grep -E '^PASS_(MAX\|MIN\|WARN)' /etc/login.defs` | `Minimum ... : 1`, `Maximum ... : 365`, `warning ... : 14` (both accounts); `365`, `1`, `14` |
 | cron dir modes | `sudo stat -c '%a %n' /etc/cron.d /etc/cron.daily` | `700` (also after an rpm-ostree update + reboot) |
 | hostfw modes | `sudo hostfw status`; `sudo hostfw noscope status` | `mode: enforce`, `noscope: enforce`, `boot mode: enforce`; `noscope mode: enforce  boot: enforce`, `watcher: active` |
+| boot fails closed | `systemctl show NetworkManager -p Requires --value \| grep -c hostfw.service`; `systemctl is-enabled mullvad-early-boot-blocking`; `systemctl is-active mullvad-early-boot-blocking` | `1`; `enabled`; `active` (ran this boot) |
 | Secure Boot | `mokutil --sb-state` | `SecureBoot enabled` |
 | kernel lockdown | `cat /sys/kernel/security/lockdown` | `[integrity]` |
 | kernel not tainted | `cat /proc/sys/kernel/tainted` | `0` |

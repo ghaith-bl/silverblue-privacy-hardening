@@ -41,6 +41,7 @@ hostfw.sh                     apply | observe | enforce | confirm | sync | api-u
                               router-open | status | counters | report | remove | install
                               uninstall
 hostfw.service                boot unit (own unit - not nftables.service)
+networkmanager-hostfw.conf     drop-in: NetworkManager needs hostfw.service (failed = no network)
 hostfw-noscope.py             watcher: GNOME Shell's cgroup id -> set noscope_cg (out_noscope)
 hostfw-noscope.service        its unit (root, CAP_NET_ADMIN only, every 5 s)
 lan-scan-restore.service      closes the LAN port scan window at boot / from its safety timer
@@ -63,6 +64,7 @@ Installed paths:
 /etc/systemd/system/lan-scan-restore.service       WantedBy=multi-user.target
 /etc/hostfw/local.conf                             vpn_dns4, vpn_api4, optional vm_iso_bridge (root 0600, never in git)
 /etc/systemd/system/hostfw.service
+/etc/systemd/system/NetworkManager.service.d/50-hostfw.conf   Requires= + After=hostfw.service
 /etc/NetworkManager/dispatcher.d/90-hostfw-sync
 ```
 
@@ -72,6 +74,11 @@ Installed paths:
 - enforce: denied traffic rejected (`icmpx admin-prohibited`, apps fail fast)
 - new flows via tunnel (`HFW-OUT-NEW`, `HFW-FWD-VM-NEW`): allowed, logged (audit, sectop)
 - switch = flush/add one rule in chain `enforce`. live, atomic, no reload
+- boot: `/etc/hostfw/mode` missing, empty or not one of the two words = enforce (warning in
+  the journal), never observe by accident
+- hostfw.service failed at boot = NetworkManager is not started (drop-in). At the console:
+  `systemctl status hostfw`, fix, `sudo systemctl start hostfw NetworkManager`. Stop or
+  restart of hostfw.service takes the network with it, `reload` does not
 - out_noscope (flows from GNOME Shell's cgroup): own switch, chain `enforce_noscope`,
   `hostfw noscope observe | enforce | status` (docs/rules.md)
 - this host: mode enforce and noscope enforce, both from boot (`/etc/hostfw/mode`,
@@ -205,7 +212,7 @@ sudo hostfw router-open 10          # tcp 80,443 to gateway, expires by itself
 ```bash
 sudo ./hostfw.sh observe            # stop rejecting, keep logging
 sudo ./hostfw.sh remove             # delete runtime table
-sudo ./hostfw.sh uninstall          # unit + dispatcher + /usr/local/sbin/hostfw
+sudo ./hostfw.sh uninstall          # unit + dispatcher + NetworkManager drop-in + /usr/local/sbin/hostfw
 sudo firewall-cmd --reload          # revert runtime firewalld cleanup
 ```
 

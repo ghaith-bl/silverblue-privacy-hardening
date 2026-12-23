@@ -65,6 +65,10 @@ sudo rm /etc/dconf/db/local.d/91-privacy /etc/dconf/db/local.d/locks/91-privacy 
 sudo systemctl unmask geoclue.service           # location service usable again
 sudo rm /etc/systemd/system/mullvad-daemon.service.d/50-socket-group.conf
 sudo systemctl daemon-reload && sudo systemctl restart mullvad-daemon
+sudo rm -r /etc/systemd/system/mullvad-early-boot-blocking.service.d; sudo systemctl disable mullvad-early-boot-blocking
+                                                 # Mullvad's early boot blocker off again
+sudo rm /etc/systemd/system/NetworkManager.service.d/50-hostfw.conf && sudo systemctl daemon-reload
+                                                 # NetworkManager starts without hostfw again
 sudo systemctl disable --now kvmlan              # VMs blocked by Mullvad again (table deleted)
 sudo rm /etc/systemd/system/kvmlan.service /etc/kvmlan.nft /usr/local/sbin/kvmlan-route && sudo systemctl daemon-reload
 sudo systemctl stop 'browsevm@*' && sudo systemctl disable --now browsevm-update.timer   # browsevm: VM gone

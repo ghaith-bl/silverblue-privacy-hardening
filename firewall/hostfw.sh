@@ -10,6 +10,9 @@ ETC_DIR=/etc/hostfw
 MODE_FILE=$ETC_DIR/mode
 SBIN=/usr/local/sbin/hostfw
 UNIT_DST=/etc/systemd/system/hostfw.service
+# NetworkManager needs hostfw.service: no filter at boot = no network
+NM_DROPIN=networkmanager-hostfw.conf
+NM_DROPIN_DST=/etc/systemd/system/NetworkManager.service.d/50-hostfw.conf
 DISPATCHER_DST=/etc/NetworkManager/dispatcher.d/90-hostfw-sync
 # noscope: GNOME Shell's cgroup (rule out_noscope), own mode, own watcher
 NOSCOPE_FILE=$ETC_DIR/noscope
@@ -59,6 +62,15 @@ live_mode() {
     else
         echo observe
     fi
+}
+
+boot_mode() {   # observe | enforce from MODE_FILE; missing, empty or anything else = enforce
+    local m=""
+    [[ -r $MODE_FILE ]] && m=$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null) || m=""
+    case $m in
+        observe|enforce) echo "$m" ;;
+        *) log "WARNING: $MODE_FILE missing or invalid: enforce" >&2; echo enforce ;;
+    esac
 }
 
 noscope_live() {   # observe | enforce | missing (table without chain enforce_noscope) | off
@@ -276,8 +288,7 @@ cmd_apply() {
 cmd_boot() {   # used by hostfw.service
     need_root
     "$NFT" -f "$ETC_DIR/hostfw.nft"
-    local mode=observe
-    [[ -r $MODE_FILE ]] && mode=$(tr -d '[:space:]' < "$MODE_FILE")
+    local mode; mode=$(boot_mode)
     if [[ $mode == enforce ]]; then
         "$NFT" add rule $T enforce reject with icmpx admin-prohibited
     fi
@@ -477,7 +488,7 @@ cmd_status() {
     else
         echo "rollback:      none"
     fi
-    echo "installed:     $([[ -f $UNIT_DST ]] && echo yes || echo no)  boot mode: $(cat "$MODE_FILE" 2>/dev/null || echo -)"
+    echo "installed:     $([[ -f $UNIT_DST ]] && echo yes || echo no)  boot mode: $(boot_mode 2>/dev/null)$([[ -s $MODE_FILE ]] || echo " (no $MODE_FILE)")"
     echo "local.conf:    $(local_cmds "$LOCAL_FILE" >/dev/null 2>&1 && echo ok || echo "MISSING / INVALID ($LOCAL_FILE)")"
     echo "vpn_dns4:      $(set_elems vpn_dns4)"
     echo "vpn_api4:      $(set_elems vpn_api4)"
@@ -547,7 +558,7 @@ cmd_install() {
     need_root
     local f
     for f in hostfw.nft hostfw.service nm-dispatcher/90-hostfw-sync hostfw-noscope.py \
-             hostfw-noscope.service "$SCAN_UNIT"; do
+             hostfw-noscope.service "$SCAN_UNIT" "$NM_DROPIN"; do
         [[ -f $SELF_DIR/$f ]] || die "missing $SELF_DIR/$f (run install from the repo folder)"
     done
     install -d -m 0755 "$ETC_DIR"
@@ -563,9 +574,11 @@ cmd_install() {
     install -m 0644 "$SELF_DIR/hostfw-noscope.service" "$NOSCOPE_UNIT_DST"
     install -m 0644 "$SELF_DIR/$SCAN_UNIT" "$SCAN_UNIT_DST"
     install -m 0755 "$SELF_DIR/nm-dispatcher/90-hostfw-sync" "$DISPATCHER_DST"
+    install -d -m 0755 "$(dirname "$NM_DROPIN_DST")"
+    install -m 0644 "$SELF_DIR/$NM_DROPIN" "$NM_DROPIN_DST"
     command -v restorecon >/dev/null &&
         restorecon -RF "$ETC_DIR" "$SBIN" "$NOSCOPE_BIN" "$UNIT_DST" "$NOSCOPE_UNIT_DST" "$SCAN_UNIT_DST" \
-            "$DISPATCHER_DST"
+            "$DISPATCHER_DST" "$(dirname "$NM_DROPIN_DST")"
     systemctl daemon-reload
     systemctl enable hostfw.service
     systemctl enable "$NOSCOPE_UNIT"
@@ -580,12 +593,15 @@ cmd_install() {
 
 cmd_uninstall() {
     need_root
+    # first: NetworkManager must never need a unit that is gone
+    rm -f "$NM_DROPIN_DST"
+    systemctl daemon-reload
     systemctl disable --now "$NOSCOPE_UNIT" >/dev/null 2>&1 || true
     systemctl disable hostfw.service >/dev/null 2>&1 || true
     systemctl disable "$SCAN_UNIT" >/dev/null 2>&1 || true
     rm -f "$UNIT_DST" "$SBIN" "$DISPATCHER_DST" "$NOSCOPE_BIN" "$NOSCOPE_UNIT_DST" "$SCAN_UNIT_DST"
     systemctl daemon-reload
-    log "uninstalled (unit, script, dispatcher). kept: $ETC_DIR (mode, local.conf)"
+    log "uninstalled (unit, script, dispatcher, NetworkManager drop-in). kept: $ETC_DIR (mode, local.conf)"
     log "runtime table untouched - remove with: hostfw.sh remove"
 }
 

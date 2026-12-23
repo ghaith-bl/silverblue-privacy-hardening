@@ -1805,17 +1805,41 @@ EOF
 
 }
 
+## Not CIS. Mullvad's early boot blocker: blocks all traffic before network-pre.target until
+## the daemon takes over. The package enables it in its install script with systemctl enable,
+## which rpm-ostree ignores in package scripts (src/libpriv/systemctl-wrapper.sh): off on
+## Silverblue until enabled by hand. Enabled only, never started here: a start replaces the
+## daemon's live rules, tunnel included. RemainAfterExit for the same reason: without it,
+## "systemctl start mullvad-daemon" with the daemon already up runs the blocker again.
+mullvad_early_block() {
+  local u=mullvad-early-boot-blocking.service
+  local d=${MULLVAD_EARLY_DROPIN:-/etc/systemd/system/$u.d/50-once.conf}
+  if ! unit_exists "$u"; then
+    warn "$u not found - early boot is covered by hostfw only"; return 0
+  fi
+  write_file "$d" 0644 <<'EOF'
+## harden-workstation.sh mullvad: once per boot. A second run while the daemon is up would
+## replace its rules and cut the tunnel.
+[Service]
+RemainAfterExit=yes
+EOF
+  systemctl daemon-reload
+  if enable_unit "$u"; then log "$u enabled (works from the next boot)"
+  else warn "$u: systemctl enable failed"; fi
+}
+
 ## Not CIS. Mullvad management socket (/var/run/mullvad-vpn): any local user can
 ## connect, disconnect and change settings by default. MULLVAD_MANAGEMENT_SOCKET_GROUP
 ## limits it to one group (mullvadvpn-app README, environment variables).
 sec_mullvad() {
+  if ! unit_exists mullvad-daemon.service; then
+    warn "mullvad-daemon.service not found - skipped"; return 0
+  fi
+  mullvad_early_block
   local dropin=/etc/systemd/system/mullvad-daemon.service.d/50-socket-group.conf
   local line="Environment=\"MULLVAD_MANAGEMENT_SOCKET_GROUP=${MULLVAD_SOCKET_GROUP}\""
   if [[ -z $MULLVAD_SOCKET_GROUP ]]; then
     log "MULLVAD_SOCKET_GROUP empty: any local user may use the Mullvad daemon"; return 0
-  fi
-  if ! unit_exists mullvad-daemon.service; then
-    warn "mullvad-daemon.service not found - skipped"; return 0
   fi
   if ! getent group "$MULLVAD_SOCKET_GROUP" >/dev/null; then
     groupadd -r "$MULLVAD_SOCKET_GROUP"; changed "group $MULLVAD_SOCKET_GROUP"

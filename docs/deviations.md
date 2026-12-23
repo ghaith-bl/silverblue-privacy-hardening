@@ -122,7 +122,11 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
   /etc/hostfw/local.conf. Undo: `mullvad api-access enable 2`
   / `enable 3` (then hostfw must mirror what `inet mullvad` allows, see README Planned).
 - Lockdown mode + hostfw boot mode enforce: no internet outside the tunnel from boot,
-  also while disconnected.
+  also while disconnected. Fail closed since 2026-12-23: NetworkManager requires
+  hostfw.service, a missing boot mode file means enforce, Mullvad's early boot blocker is
+  enabled (off on Silverblue: rpm-ostree ignores the package's `systemctl enable`). Before,
+  hostfw failing at boot left the network open until the daemon was up. Cost: a broken
+  hostfw = no network until fixed at the console (firewall/README.md).
 - No DNS servers on Wi-Fi / cable profiles (netprivacy, 2026-10-31). Problem: 2 profiles
   had a static public resolver; resolved used it while the tunnel had no DNS (reconnect):
   20 queries uid 990 out of the tunnel, blocked by hostfw (`out_dns`), not a leak.

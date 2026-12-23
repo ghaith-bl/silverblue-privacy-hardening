@@ -25,6 +25,7 @@ https://mullvad.net/help/install-mullvad-app-linux
 
     systemctl is-enabled mullvad-daemon    # enabled
     rpm -qi mullvad-vpn | grep -iE '^(version|signature)'
+    systemctl is-enabled mullvad-early-boot-blocking   # enabled (mullvad section; see below)
     mullvad lockdown-mode set on           # first: kill switch also while disconnected
     mullvad auto-connect set on            # connects at boot, before login
     mullvad account login                  # number typed at the prompt, never in a file
@@ -33,6 +34,13 @@ https://mullvad.net/help/install-mullvad-app-linux
     mullvad api-access disable 2           # Mullvad Bridges
     mullvad connect
     mullvad status -v
+
+Early boot blocker (`mullvad-early-boot-blocking.service`): Mullvad's own unit, blocks all
+traffic before the network starts until the daemon takes over. The package turns it on in
+its install script, rpm-ostree ignores that (`systemctl enable` in package scripts), so it
+stays off on Silverblue. The mullvad section enables it, with a drop-in: once per boot.
+Daemon dead after boot = no network. At the console: `sudo systemctl start mullvad-daemon`,
+last resort `sudo nft delete table inet mullvad` (hostfw still blocks the uplink).
 
 Management socket for group `mullvad` only: `sudo ./harden-workstation.sh mullvad`,
 then log out and in.
