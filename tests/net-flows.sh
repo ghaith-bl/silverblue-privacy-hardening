@@ -141,9 +141,9 @@ ports_of() {
           if (f[1] ~ /^[0-9]+$/ && f[2] ~ /^[a-z|]+$/ && f[3] ~ /^(tcp|udp)$/) print f[1] "/" f[3], f[2] } } }'
 }
 
-scan_done() { head -c "$MAX_FILE" "$1" 2>/dev/null | grep -qE '^# Nmap done at .* -- 1 IP address \(1 host up\)'; }
+scan_done() { grep -qE '^# Nmap done at .* -- 1 IP address \(1 host up\)' < <(head -c "$MAX_FILE" "$1" 2>/dev/null); }
 
-scan_down() { head -c "$MAX_FILE" "$1" 2>/dev/null | grep -qE '^# Nmap done at .* -- 1 IP address \(0 hosts up\)'; }
+scan_down() { grep -qE '^# Nmap done at .* -- 1 IP address \(0 hosts up\)' < <(head -c "$MAX_FILE" "$1" 2>/dev/null); }
 
 # check_scan <file stem> <label> <bad state regex> <must be open, space list> <may be open> [down-ok]
 # down-ok: "0 hosts up" counts as PASS (IPv6 on the same link: no neighbour answer = no path)
@@ -350,7 +350,7 @@ MODE=unknown
 while read -r p; do is_port "$p" && [[ ",$UDPX," != *",$p,"* ]] && UDPX+=",$p"; done < <(
   ss -H -uln | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|::1)' | sed -nE 's/.*:([0-9]+)$/\1/p' | sort -un)
 if (( ROOT )); then
-  if sudo nft list chain inet hostfw enforce 2>/dev/null | grep -qE '^[[:space:]]+reject'; then MODE=enforce
+  if grep -qE '^[[:space:]]+reject' < <(sudo nft list chain inet hostfw enforce 2>/dev/null); then MODE=enforce
   elif sudo nft list table inet hostfw >/dev/null 2>&1; then MODE=observe
   else MODE=missing; fi
 fi
