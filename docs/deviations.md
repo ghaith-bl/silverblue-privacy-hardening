@@ -13,7 +13,6 @@ new scap-security-guide version (both change what the scanner reads and what it 
 | Rule | Decision | Reason | Tailoring |
 |------|----------|--------|-----------|
 | `kernel_module_overlayfs_disabled` | skip | Silverblue composefs is built on overlayfs + EROFS; Podman/toolbox also need it | unselect |
-| `xwayland_disabled` | skip | kept at first for Steam and its games (X11), gone since 2026-12-18. Open: find what still needs X11 here, then decide again | unselect |
 | `sysctl_net_ipv4_ip_forward`, `sysctl_net_ipv4_conf_all_forwarding`, `sysctl_net_ipv4_conf_default_forwarding` | skip | libvirt NAT (`virbr0`) and rootful Podman need IPv4 forwarding | unselect |
 | `sysctl_net_ipv4_conf_all_rp_filter`, `sysctl_net_ipv4_conf_default_rp_filter` | set `2` (loose) | strict mode can drop WireGuard traffic; NetworkManager itself switches to loose on multihomed hosts | value `sysctl_net_ipv4_conf_all_rp_filter_value=2`, `sysctl_net_ipv4_conf_default_rp_filter_value=2` |
 | `package_dnsmasq_removed` | skip | libvirt default network DHCP/DNS | unselect |
@@ -71,6 +70,7 @@ compromise: change the password at once (`sudo passwd <user>` works the same day
 | `audit_rules_dac_modification_*` (14), `audit_rules_file_deletion_events_*` (5), `audit_rules_unsuccessful_file_modification_*` (5) | off by default | thousands of events/hour from Steam and Brave caches; `ENABLE_NOISY_AUDIT=yes` to apply | unselect |
 | `audit_rules_time_clock_settime` | `subj_type!=chronyd_t` filter | chronyd adjusts the clock constantly | unselect |
 | `accounts_password_pam_modules_in_authselect_profile` | keep Fedora's authselect profile `local` | the rule wants a custom profile copied from `local`; the PAM lines would be the same (faillock, pwhistory, pwquality: features of `local`, set by the `pam` section). A copy gets no fixes from Fedora's updates of `local`, and a broken custom profile can lock out the only sudo account (root is locked). Decision 2026-11-09 | unselect |
+| `xwayland_disabled` | done another way | the rule wants `WaylandEnable=false` in `/etc/gdm/custom.conf`; GDM 50 no longer reads it (scap-security-guide says so for Ubuntu 26.04). XWayland was kept for Steam (gone since 2026-12-18); off since 2026-12-26 with mutter's `--no-x11` in the desktop session's unit (`XWAYLAND=off`, gnome section) | unselect |
 | `sshd_set_keepalive`, `sshd_set_idle_timeout` (also reads the count) | `ClientAliveCountMax 3` (`sshd` section, server masked) | with `ClientAliveInterval 15`: a dead client is dropped after about 45 s; the profile value `1` drops it after one missed reply | value `var_sshd_set_keepalive=3` |
 
 ## Not CIS, added (2026-11-23)

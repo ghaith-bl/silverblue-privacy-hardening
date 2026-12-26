@@ -62,6 +62,9 @@ sudo rm /etc/dconf/db/gdm.d/90-cis-hardening /etc/dconf/db/gdm.d/locks/90-cis-ha
 sudo rm /etc/dconf/db/local.d/91-privacy /etc/dconf/db/local.d/locks/91-privacy && sudo dconf update
                                                  # gnome: location + privacy keys free again (LOCATION_OFF /
                                                  # GNOME_PRIVACY=no, else the next run writes them back)
+sudo rm /etc/systemd/user/org.gnome.Shell@user.service.d/50-no-x11.conf   # gnome: XWayland back, next login
+                                                 # (XWAYLAND=on, else the next run writes it back). GNOME does
+                                                 # not start after an update: the same line, from a text console
 sudo systemctl unmask geoclue.service           # location service usable again
 sudo rm /etc/systemd/system/mullvad-daemon.service.d/50-socket-group.conf
 sudo systemctl daemon-reload && sudo systemctl restart mullvad-daemon

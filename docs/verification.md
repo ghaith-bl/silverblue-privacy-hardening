@@ -171,6 +171,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | microphone off | `wpctl status` | `Sources:` empty |
 | location off | `gsettings get org.gnome.system.location enabled`; `gsettings writable org.gnome.system.location enabled`; `systemctl is-enabled geoclue.service` | `false`; `false` (locked); `masked` |
 | GNOME privacy keys | `dconf list-locks /org/gnome/desktop/`; `gsettings get org.gnome.desktop.privacy remember-recent-files` | the 13 privacy / notifications keys + `location/enabled`, `datetime/automatic-timezone` (15); `false` |
+| no XWayland | after a login: `pgrep -a Xwayland; systemctl --user show org.gnome.Shell@user.service -p ExecStart; echo "[$DISPLAY]"` | no Xwayland line; `--no-x11` in the start line; `[]` |
 | journal one month | `systemd-analyze cat-config systemd/journald.conf \| grep MaxRetention`; `journalctl --list-boots \| head -2` | `MaxRetentionSec=1month`; first boot not older than about a month |
 | no exposed listeners | `sudo ss -tulpn` | only localhost / `virbr0` / WireGuard |
 | SSH server fully off | `systemctl is-enabled sshd.service sshd.socket sshd-unix-local.socket`; `grep -o 'systemd.ssh_auto=[^ ]*' /proc/cmdline`; `ss -xl \| grep -c ssh-unix-local`; `ssh -o BatchMode=yes .host true` | `masked` x3; `systemd.ssh_auto=no` (after the reboot); `0`; fails (no socket) |

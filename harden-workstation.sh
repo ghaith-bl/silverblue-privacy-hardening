@@ -16,7 +16,6 @@
 #
 # Deliberately NOT applied (would break this machine):
 #   - overlay module blacklist  -> Silverblue composefs, podman/toolbox
-#   - XWayland disabled         -> Steam client and most games run on X11
 #   - ip_forward = 0 / remove dnsmasq -> libvirt NAT network for KVM, rootful podman
 #   - rp_filter = 1 (strict)    -> can drop WireGuard VPN traffic (using 2)
 #   - lock after password expiry -> root is locked: an expired admin = no sudo at all
@@ -60,6 +59,9 @@ GNOME_PRIVACY="yes"          # gnome section, locked: no recent-files list or ap
                              # name in the top bar / identity in notifications, camera +
                              # microphone off for apps (portal); "no" = leave
 GNOME_OLD_FILES_DAYS=1       # gnome section (GNOME_PRIVACY): days before trash / temp files go
+XWAYLAND="off"               # gnome section: "off" = the desktop session starts without XWayland
+                             # (gnome-shell --no-x11): X11-only programs do not start; "on" =
+                             # GNOME's default, started when a program asks for X11
 PASS_MAX_DAYS=365            # pwage section: password max age (days) for new and existing accounts
 PASS_MIN_DAYS=1              # pwage section: min days between changes (pwhistory counts: no 24
                              # changes in a row back to the old password); 0 = none
@@ -588,6 +590,41 @@ display-local='disabled'
   if [[ $LOCATION_OFF == yes ]]; then mask_units geoclue.service; fi
 }
 
+# XWayland off (CIS wants it too, with gdm's WaylandEnable=false, which GDM 50 no longer
+# reads). mutter's own option --no-x11, added to the
+# start line of the unit GNOME ships, for the desktop session only: the login screen
+# (another instance of the unit) keeps its line. Next login. The option must be there: with
+# an unknown one GNOME Shell does not start and nobody can log in
+USER_UNITS=/usr/lib/systemd/user            # tests: other folders
+USER_UNITS_ETC=/etc/systemd/user
+MUTTER_LIBS=/usr/lib64
+gnome_xwayland() {
+  local unit="$USER_UNITS/org.gnome.Shell@.service" start
+  local f="$USER_UNITS_ETC/org.gnome.Shell@user.service.d/50-no-x11.conf"
+  if [[ $XWAYLAND != off ]]; then
+    if [[ -e $f || -L $f ]]; then
+      backup "$f"; rm -f "$f"; rmdir --ignore-fail-on-non-empty "$(dirname "$f")"
+      log "removed $f (XWayland back at the next login)"; changed "removed $f"
+    fi
+    return 0
+  fi
+  start=$(grep '^ExecStart=' "$unit" 2>/dev/null || true)
+  if [[ ! $start =~ ^ExecStart=/usr/bin/gnome-shell( [^$'\n']*)?$ ]]; then
+    warn "XWayland left as it is: no single gnome-shell start line in $unit"; return 0
+  fi
+  if ! grep -qsF -- 'no-x11' "$MUTTER_LIBS"/libmutter-*.so.*; then
+    warn "XWayland left as it is: this mutter has no option --no-x11"; return 0
+  fi
+  write_file "$f" 0644 <<EOF
+# harden-workstation.sh gnome: XWAYLAND=off, no X11 programs in the desktop session.
+# The start line is the one of $unit + --no-x11: after a new
+# GNOME version run the gnome section again. GNOME does not start: remove this file
+[Service]
+ExecStart=
+$start --no-x11
+EOF
+}
+
 sec_gnome() {
   local profile_src content f
   if ! grep -qs 'system-db:local' /etc/dconf/profile/user /usr/share/dconf/profile/user; then
@@ -648,6 +685,7 @@ EOF
     fi
   done
   gnome_privacy
+  gnome_xwayland
   if (( $(section_changes) )); then
     if dconf update; then log "dconf databases updated (log out/in to see changes)"
     else warn "dconf update failed - run: sudo dconf update"; fi

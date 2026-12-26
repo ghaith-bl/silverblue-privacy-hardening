@@ -35,10 +35,10 @@ Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same se
 
 | Count | Kind | Tailored |
 |------:|------|----------|
-| 11 | Would break this machine | 9 unselected, 2 my value (`rp_filter` 2) |
+| 10 | Would break this machine | 8 unselected, 2 my value (`rp_filter` 2) |
 | 10 | Not useful on a personal device | unselected |
 | 1  | Two accounts | unselected |
-| 34 | Changed on purpose | 27 unselected, 7 my value |
+| 35 | Changed on purpose | 28 unselected, 7 my value |
 | 16 | Scanner false positives on Silverblue | unselected |
 | 4  | Rootless container storage | unselected |
 | 4  | Backlog | scanned: the 4 tailored fails |
@@ -46,7 +46,7 @@ Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same se
 - Would break this machine: `kernel_module_overlayfs_disabled`,
   `kernel_module_usb-storage_disabled`, `package_dnsmasq_removed`, `package_httpd_removed`,
   `package_rsync_removed`, `sysctl_net_ipv4_ip_forward`, `sysctl_net_ipv4_conf_all_forwarding`,
-  `sysctl_net_ipv4_conf_default_forwarding`, `xwayland_disabled`; my value:
+  `sysctl_net_ipv4_conf_default_forwarding`; my value:
   `sysctl_net_ipv4_conf_all_rp_filter`, `sysctl_net_ipv4_conf_default_rp_filter`.
 - Not useful on a personal device: `accounts_tmout`, `banner_etc_issue_cis`,
   `banner_etc_issue_net_cis`, `dconf_gnome_banner_enabled`, `dconf_gnome_login_banner_text`,
@@ -57,7 +57,7 @@ Reasons and check commands: [docs/deviations.md](../docs/deviations.md), same se
 - Changed on purpose: `audit_rules_dac_modification_*` (14),
   `audit_rules_file_deletion_events_*` (5), `audit_rules_unsuccessful_file_modification_*` (5),
   `audit_rules_time_clock_settime`, `sysctl_kernel_yama_ptrace_scope`,
-  `accounts_password_pam_modules_in_authselect_profile`; my value:
+  `accounts_password_pam_modules_in_authselect_profile`, `xwayland_disabled`; my value:
   `sysctl_kernel_kptr_restrict`, `auditd_data_disk_full_action`,
   `auditd_data_retention_admin_space_left_action`, `auditd_data_retention_space_left_action`,
   `auditd_data_retention_max_log_file_action`, `sshd_set_keepalive`, `sshd_set_idle_timeout`.

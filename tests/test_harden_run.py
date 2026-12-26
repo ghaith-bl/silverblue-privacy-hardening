@@ -535,6 +535,61 @@ class GnomePrivacy(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.d, 'db/local.d/locks/91-privacy')))
 
 
+class GnomeXwayland(unittest.TestCase):
+    """gnome_xwayland (XWAYLAND): the drop-in for the desktop session's GNOME Shell unit."""
+    START = 'ExecStart=/usr/bin/gnome-shell --mode=%i\n'
+
+    tearDown, bash = Run.tearDown, Run.bash
+
+    def setUp(self):
+        Run.setUp(self)
+        for sub in ('units', 'lib'):
+            os.mkdir(os.path.join(self.d, sub))
+        self.unit = os.path.join(self.d, 'units/org.gnome.Shell@.service')
+        self.lib = os.path.join(self.d, 'lib/libmutter-99.so.0')
+        self.conf = os.path.join(self.d, 'etc/org.gnome.Shell@user.service.d/50-no-x11.conf')
+        write(self.unit, '[Service]\nType=notify\n' + self.START)
+        write(self.lib, 'x\0no-x11\0y')
+
+    def run_it(self, want='off'):
+        return self.bash(f'''D="{self.d}"
+            USER_UNITS="$D/units" USER_UNITS_ETC="$D/etc" MUTTER_LIBS="$D/lib"
+            sec_gnome() {{ CUR_SECTION=gnome; gnome_xwayland; }}
+            XWAYLAND={want}
+            run_sections gnome
+            ''')
+
+    def test_off_then_no_change_then_on(self):
+        rc, out = self.run_it()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r'gnome +1 change')
+        lines = [x for x in read(self.conf).splitlines() if not x.startswith('#')]
+        self.assertEqual(lines, ['[Service]', 'ExecStart=',
+                                 'ExecStart=/usr/bin/gnome-shell --mode=%i --no-x11'])
+        self.assertEqual(os.stat(self.conf).st_mode & 0o777, 0o644)
+        self.bk = os.path.join(self.d, 'backup2')
+        rc, out = self.run_it()
+        self.assertRegex(out, r'gnome +no change')
+        self.bk = os.path.join(self.d, 'backup3')
+        rc, out = self.run_it('on')
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r'gnome +1 change')
+        self.assertFalse(os.path.exists(os.path.dirname(self.conf)))
+
+    def test_unknown_start_line_or_no_option_is_left(self):
+        good = read(self.unit)
+        for text in ('[Service]\n', good + self.START, good.replace('gnome-shell', 'other')):
+            write(self.unit, text)
+            rc, out = self.run_it()
+            self.assertIn('XWayland left as it is: no single', out)
+            self.assertFalse(os.path.exists(self.conf))
+        write(self.unit, good)
+        write(self.lib, 'nothing')
+        rc, out = self.run_it()
+        self.assertIn('no option --no-x11', out)
+        self.assertFalse(os.path.exists(self.conf))
+
+
 class SysctlApply(unittest.TestCase):
     """sysctl_apply: the refused write of a ptrace scope already 3 is not a failure."""
     YAMA = 'sysctl: setting key "kernel.yama.ptrace_scope": Invalid argument'

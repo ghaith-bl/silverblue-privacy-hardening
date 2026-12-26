@@ -9,7 +9,6 @@
     <xccdf-1.2:title override="true">CIS Fedora L2 Workstation (DRAFT), tailored: deviations of silverblue-privacy-hardening</xccdf-1.2:title>
     <!-- Would break this machine -->
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_kernel_module_overlayfs_disabled" selected="false"/>
-    <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_xwayland_disabled" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_ip_forward" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_all_forwarding" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_sysctl_net_ipv4_conf_default_forwarding" selected="false"/>
@@ -63,6 +62,7 @@
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_audit_rules_unsuccessful_file_modification_truncate" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_audit_rules_time_clock_settime" selected="false"/>
     <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_accounts_password_pam_modules_in_authselect_profile" selected="false"/>
+    <xccdf-1.2:select idref="xccdf_org.ssgproject.content_rule_xwayland_disabled" selected="false"/>
     <xccdf-1.2:set-value idref="xccdf_org.ssgproject.content_value_sysctl_kernel_kptr_restrict_value">2</xccdf-1.2:set-value>
     <xccdf-1.2:set-value idref="xccdf_org.ssgproject.content_value_var_auditd_disk_full_action">suspend</xccdf-1.2:set-value>
     <xccdf-1.2:set-value idref="xccdf_org.ssgproject.content_value_var_auditd_admin_space_left_action">suspend</xccdf-1.2:set-value>
