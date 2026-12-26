@@ -51,7 +51,7 @@ API access only Direct: the one method hostfw allows outside the tunnel
 Not used: split tunneling, custom DNS, DNS content blockers, Allow LAN.
 
 VMs (libvirt `virbr0`): blocked by the LAN block too. `sudo ./harden-workstation.sh
-kvmlan` marks host <-> VM packets the way Mullvad documents for split tunneling (own
+kvmlan` marks new host <-> VM connections the way Mullvad documents for split tunneling (own
 table `inet kvmlan`), Allow LAN stays off (docs/deviations.md).
 
 ## How it fits hostfw
@@ -64,7 +64,7 @@ table `inet kvmlan`), Allow LAN stays off (docs/deviations.md).
 | API outside the tunnel | uid 0 tcp/443 to the API address, no mark | `vpn_api4` (local.conf) -> `out_vpn_api` |
 | routing | `not fwmark 0x6d6f6c65 lookup 1836018789` (table id = the mark) | - |
 | kill switch | table `inet mullvad`, policy drop in / out / forward | not touched |
-| split tunneling | `mullvad-exclude` (setuid root), ct mark 0xf41 + mark 0x6d6f6c65 | not accepted -> out_leak |
+| split tunneling | `mullvad-exclude` (setuid root), ct mark 0xf41 + mark 0x6d6f6c65 | rejected in every mode -> out_split |
 | libvirt bridge | blocked while Allow LAN is off | `inet kvmlan` sets the same marks on new host <-> VM connections only; `if_trusted` / `in_vm`; forwarded VM flow with the mark -> fwd_vm_split |
 | VM routing | from the bridges: prefs 32701-32702 (kvmlan-route), before main (32766) | table 1836018789, then unreachable |
 
@@ -87,7 +87,8 @@ table `inet kvmlan`), Allow LAN stays off (docs/deviations.md).
 - `mullvad-exclude` ships setuid root with the package (any local user can start a program
   outside the tunnel). Audited (`privileged` list, watch rule `split-tunnel` in sectop).
   Test 2026-11-01 (firewall/docs/observe-log.md): the excluded flow stayed in the tunnel,
-  nothing on the uplink.
+  nothing on the uplink. Since 2026-11-05 hostfw rejects it in every mode (`out_split`,
+  firewall/docs/rules.md).
 - ICMP echo TTL=1 to the relay on the uplink, uid 0, no mark (before / at connect): rejected,
   connect not affected.
 - `inet mullvad` and `inet hostfw` both filter: a packet leaves only if both accept.

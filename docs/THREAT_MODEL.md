@@ -61,7 +61,8 @@ studying, testing and adding, and this page changes with it.
   keyring are open to it. The kernel is hardened to make the step to root harder.
 - **I plug in a USB stick I do not know.** It is blocked until I allow it as admin.
 - **Updates.** System updates are prepared every day and used at the next reboot; apps
-  every day; the browsing VM is rebuilt every week.
+  every day; the browsing VM is rebuilt after 7 days, or sooner when a newer browser
+  is out.
 - **I walk away.** The screen locks after 15 minutes idle; new USB devices stay blocked.
 - **I check.** sectop shows what goes out and what tries to come in; audit rules record
   sensitive changes.
@@ -109,7 +110,8 @@ studying, testing and adding, and this page changes with it.
   networks, ISPs, sites, trackers, data brokers and service providers
 - G2 security: a smaller attack surface, a hardened kernel and exploit mitigations, so a
   vulnerability is harder to exploit and does less harm. Measured against CIS Benchmark
-  (OpenSCAP), KSPP, DISA STIG RHEL 9, NIST SP 800-53 / 800-63B, CIS Controls v8.1
+  (OpenSCAP), KSPP, DISA STIG (RHEL 10; RHEL 9 where an older entry of deviations.md
+  says so), NIST SP 800-53 / 800-63B, CIS Controls v8.1
 - G3 verifiable: measured (OpenSCAP, sectop, before / after on the host), documented,
   reversible
 
