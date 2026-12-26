@@ -143,7 +143,7 @@ Watch for:
 - `HFW-OUT-LAN` udp 547 -> ff02::1:2 -> NM DHCPv6 solicit (expected, router uses SLAAC)
 - `HFW-OUT-LAN` IGMP -> IPv4 multicast membership reports (expected, stay blocked; IPv6's
   MLDv2 reports are allowed: neighbor discovery needs them)
-- `HFW-OUT-DISCO` brave / steam -> expected, keep blocked
+- `HFW-OUT-DISCO` brave -> expected, keep blocked
 - `HFW-IN-LAN` -> who on the LAN tries to reach me
 - `HFW-OUT-NEW` -> every new flow via tunnel (allowed): who talks to what. Not in report top flows
 - `HFW-OUT-NOSCOPE` -> a process in GNOME Shell's cgroup opened a flow (an app without its
@@ -184,7 +184,7 @@ ping -c1 "$GW"
 sudo virsh start <vm>; ssh <vm>           # VM: curl -sI https://fedoraproject.org
 podman run --rm registry.fedoraproject.org/fedora-minimal curl -sI https://fedoraproject.org
 kubectl get nodes                          # kind
-# Steam offline game, Brave, Firefox
+# Brave, Firefox
 # mullvad reconnect -> browse; mullvad relay update while disconnected -> out_wg grows, no OUT-LEAK
 ```
 

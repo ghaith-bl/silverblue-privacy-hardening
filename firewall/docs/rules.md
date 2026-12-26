@@ -158,7 +158,7 @@ observe-log.md (2026-11-01, 2026-11-05).
 on the way out are dropped on the way in too, whatever a firewalld zone allows (a
 service added by mistake, `mdns` in a zone). No log: phones and TVs send mDNS / SSDP all
 the time; the counter is exact. Drop, not reject: no answer to a scanner on the LAN.
-Steam keeps its sockets open (udp 27036, mDNS udp 5353, most likely its built-in browser, also
+Seen while Steam was installed (until 2026-12-18): it keeps its sockets open (udp 27036, mDNS udp 5353, most likely its built-in browser, also
 with Remote Play and LAN transfers off): nothing reaches them, nothing leaves them.
 
 `*-NEW` = audit of allowed flows via the tunnel (sectop):

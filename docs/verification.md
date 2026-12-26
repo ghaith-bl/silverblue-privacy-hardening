@@ -21,7 +21,6 @@ Tests run after hardening + reboot. All passed.
 | VM kill switch | `mullvad disconnect`; in the VM: `curl -sI -m 10 https://archlinux.org`; `mullvad connect`; again | fails; `HTTP/2 200` after connect |
 | VM large download (MTU) | `curl -o /dev/null 'https://speed.cloudflare.com/__down?bytes=20000000'` | 20000000 bytes |
 | Podman / kind | `podman ps`, `kubectl get nodes` | `Ready` |
-| Steam game | launch | OK |
 | Speakers | `speaker-test -c 2 -t wav -l 1` | OK |
 
 ## Network flows (2026-11-24)
@@ -231,7 +230,7 @@ is locked, so `NET_FLOWS_DIR=~/admin-inbox/net-flows` there (default `~/net-flow
 | IRQ remapping | `sudo journalctl -k -b -g 'remapping'`; `grep -c 'IR-' /proc/interrupts` | `Enabled IRQ remapping in x2apic mode` (AMD: `Interrupt remapping enabled`); more than 0 |
 | IOMMU groups | `cat /sys/kernel/iommu_groups/*/type \| sort \| uniq -c` | only `DMA` (not `identity`, not `DMA-FQ`) |
 | early PCI DMA off | `grep -o 'efi=[^ ]*' /proc/cmdline` (the EFI stub prints to the firmware console, not the kernel log); boot, LUKS unlock, USB keyboard at GDM, Wi-Fi, NVMe | `efi=disable_early_pci_dma`; all work |
-| 32-bit off | `sudo tools/ia32.sh status`; `sudo journalctl -k -b -g '32-bit emulation'` after it | `this boot: kernel arg says off, a 32-bit test program: off`, `next boot: off`; `32-bit emulation disabled. You can reenable with ia32_emulation=on`. Steam mode: both `on`, sectop row `ia32-off` warn |
+| 32-bit off | `sudo tools/ia32.sh status`; `sudo journalctl -k -b -g '32-bit emulation'` after it | `this boot: kernel arg says off, a 32-bit test program: off`, `next boot: off`; `32-bit emulation disabled. You can reenable with ia32_emulation=on`. Switched on for a 32-bit program: both `on`, sectop row `ia32-off` warn |
 | debugfs off | `grep -c debugfs /proc/mounts`; `test -d /sys/kernel/debug && echo present \|\| echo absent` | `0`; `absent` (sys-kernel-debug.mount skipped by its condition, not failed) |
 | io_uring refused | `python3 -I -c 'import ctypes; l = ctypes.CDLL(None, use_errno=True); print(l.syscall(425, 1, ctypes.create_string_buffer(120)), ctypes.get_errno())'` | `-1 1` (EPERM) |
 | io_uring tries since boot | `sudo ausearch -k io-uring -ts boot -i \| grep -o 'exe=[^ ]*' \| sort \| uniq -c` | only the test above (python3) |

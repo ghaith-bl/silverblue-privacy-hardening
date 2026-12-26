@@ -13,7 +13,7 @@ new scap-security-guide version (both change what the scanner reads and what it 
 | Rule | Decision | Reason | Tailoring |
 |------|----------|--------|-----------|
 | `kernel_module_overlayfs_disabled` | skip | Silverblue composefs is built on overlayfs + EROFS; Podman/toolbox also need it | unselect |
-| `xwayland_disabled` | skip | Steam client and most games run on X11 via XWayland | unselect |
+| `xwayland_disabled` | skip | kept at first for Steam and its games (X11), gone since 2026-12-18. Open: find what still needs X11 here, then decide again | unselect |
 | `sysctl_net_ipv4_ip_forward`, `sysctl_net_ipv4_conf_all_forwarding`, `sysctl_net_ipv4_conf_default_forwarding` | skip | libvirt NAT (`virbr0`) and rootful Podman need IPv4 forwarding | unselect |
 | `sysctl_net_ipv4_conf_all_rp_filter`, `sysctl_net_ipv4_conf_default_rp_filter` | set `2` (loose) | strict mode can drop WireGuard traffic; NetworkManager itself switches to loose on multihomed hosts | value `sysctl_net_ipv4_conf_all_rp_filter_value=2`, `sysctl_net_ipv4_conf_default_rp_filter_value=2` |
 | `package_dnsmasq_removed` | skip | libvirt default network DHCP/DNS | unselect |
@@ -349,8 +349,8 @@ Most FAIL rows are Fedora build options (signed Fedora kernel, not changed here)
   32-bit program ("Exec format error", once in the kernel log "32-bit emulation
   disabled") and has no 32-bit system call entry (int 0x80, sysenter) for any process,
   so the compat code (a source of kernel bugs) is out of reach, from a sandboxed browser
-  too. Only Steam needs 32-bit here (its client and many games): `sudo tools/ia32.sh on`
-  and a reboot before playing, `sudo tools/ia32.sh off` and a reboot after (a run of the
+  too. Nothing here needs 32-bit since Steam is gone (2026-12-18). For a 32-bit program:
+  `sudo tools/ia32.sh on` and a reboot before, `sudo tools/ia32.sh off` and a reboot after (a run of the
   kargs section turns it off too). sectop's posture row `ia32-off` warns while it is
   on. The audit rules with `arch=b32` stay (they load either way and match nothing while
   it is off). Check: `sudo tools/ia32.sh status` (runs a 96-byte 32-bit program).
